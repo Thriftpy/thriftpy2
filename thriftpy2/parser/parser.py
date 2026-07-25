@@ -202,8 +202,12 @@ def p_const_ref(p):
         father = child
         child = getattr(child, name, None)
         if child is None:
-            raise ThriftParserError(
-                f"Can't find name {p[1]!r} at line {p.lineno(1)}")
+            # The referenced name may simply not have been parsed yet, e.g. an
+            # enum member used as a default value before the enum is defined.
+            # Defer it like other forward references; it is resolved by
+            # _fill_incomplete_ttype() once the whole file has been parsed.
+            p[0] = ('UNKNOWN_CONST_REF', p[1], p.lineno(1))
+            return
 
     if _get_ttype(child) is None or _get_ttype(father) == TType.I32:
         # child is a constant or enum value
@@ -782,12 +786,18 @@ def _fill_incomplete_ttype(tmodule, definition, incomplete_type):
     """
     # construct incomplete types' thrift_spec
     if isinstance(definition, tuple):
+        # construct a constant reference that was not defined yet when it was
+        # used, e.g. an enum member used as a default value before the enum
+        # itself is declared
+        if definition[0] == 'UNKNOWN_CONST_REF':
+            return _get_const_value(tmodule, definition[1], definition[2])
         # construct const value
         if definition[0] == 'UNKNOWN_CONST':
             ttype = _get_definition(
                 tmodule, incomplete_type[definition[1]][0], definition[3],
                 incomplete_type)
-            return _cast(ttype)(definition[2])
+            return _cast(ttype)(
+                _fill_incomplete_ttype(tmodule, definition[2], incomplete_type))
         # construct incomplete alias type
         elif definition[1] in incomplete_type:
             return (
@@ -818,6 +828,15 @@ def _fill_incomplete_ttype(tmodule, definition, incomplete_type):
                     _fill_incomplete_ttype(definition, attr, incomplete_type))
     # if type is a struct, search it if there are incomplete types
     elif isinstance(definition, TPayloadMeta):
+        default_spec = getattr(definition, 'default_spec', None)
+        if default_spec:
+            new_default_spec = [
+                (name, _fill_incomplete_ttype(tmodule, value, incomplete_type))
+                for name, value in default_spec
+            ]
+            if new_default_spec != default_spec:
+                gen_init(definition, None, new_default_spec)
+                definition.default_spec = new_default_spec
         for index, value in definition.thrift_spec.items():
             # if the ttype of the field is a single type and it is incompleted
             if value[0] in incomplete_type:
@@ -883,6 +902,20 @@ def _fill_incomplete_ttype(tmodule, definition, incomplete_type):
                 attr.thrift_spec[index] = _fill_incomplete_ttype(
                     tmodule, value, incomplete_type)
     return definition
+
+
+def _get_const_value(thrift, name, lineno):
+    """Resolve a constant/enum-member reference deferred during parsing."""
+    child = father = thrift
+    for part in name.split('.'):
+        father = child
+        child = getattr(child, part, None)
+        if child is None:
+            raise ThriftParserError(
+                f"Can't find name {name!r} at line {lineno}")
+    if _get_ttype(child) is None or _get_ttype(father) == TType.I32:
+        return child
+    raise ThriftParserError(f'No enum value or constant found named {name!r}')
 
 
 def _get_definition(thrift, name, lineno, incomplete_type):
