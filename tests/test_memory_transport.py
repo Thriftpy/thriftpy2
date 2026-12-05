@@ -72,6 +72,21 @@ if CYTHON:
                 big.close()
             assert b"x" == m.getvalue()
 
+        @skipIf(sys.maxsize <= 2 ** 32, "needs a 64-bit address space")
+        def test_write_too_long(self):
+            # a length past the int range must fail instead of being
+            # truncated into a short or empty write
+            for size in (2 ** 31, 2 ** 32 + 1):
+                m = self.trans(b"x")
+                big = mmap.mmap(-1, size)
+                try:
+                    with self.assertRaises(MemoryError):
+                        m.write(big)
+                    with self.assertRaises(MemoryError):
+                        m.setvalue(big)
+                finally:
+                    big.close()
+
         def test_read(self):
             m = self.trans(b"hello world")
             b = m.read(5)
