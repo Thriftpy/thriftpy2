@@ -1,4 +1,6 @@
-from unittest import TestCase
+import mmap
+import sys
+from unittest import TestCase, skipIf
 
 from thriftpy2.transport.memory import TMemoryBuffer
 from thriftpy2._compat import CYTHON
@@ -56,6 +58,19 @@ if CYTHON:
             m.read(6)
             m.write(b"hellowaaa")
             assert b"orldhellowaaa" == m.getvalue()
+
+        @skipIf(sys.maxsize <= 2 ** 32, "needs a 64-bit address space")
+        def test_write_size_overflow(self):
+            # 1 buffered byte plus 2 ** 31 - 1 new ones does not fit in the
+            # int sizes of the buffer, so nothing may be copied into it
+            m = self.trans(b"x")
+            big = mmap.mmap(-1, 2 ** 31 - 1)
+            try:
+                with self.assertRaises(MemoryError):
+                    m.write(big)
+            finally:
+                big.close()
+            assert b"x" == m.getvalue()
 
         def test_read(self):
             m = self.trans(b"hello world")
