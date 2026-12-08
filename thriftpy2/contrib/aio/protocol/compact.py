@@ -1,8 +1,10 @@
+from __future__ import annotations
+
 from struct import unpack
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 from thriftpy2.protocol.exc import TProtocolException
-from thriftpy2.thrift import TException, TType
+from thriftpy2.thrift import TException, TPayload, TType
 from thriftpy2.protocol.compact import (
     from_zig_zag,
     CompactType,
@@ -11,10 +13,13 @@ from thriftpy2.protocol.compact import (
 
 from .base import TAsyncProtocolBase
 
+if TYPE_CHECKING:
+    from ..transport.base import TAsyncTransportBase
+
 BIN_TYPES = (TType.STRING, TType.BINARY)
 
 
-async def read_varint(trans):
+async def read_varint(trans: TAsyncTransportBase) -> int:
     result = 0
     shift = 0
 
@@ -30,17 +35,19 @@ async def read_varint(trans):
 class TAsyncCompactProtocol(_TCompactProtocolBase, TAsyncProtocolBase):
     """Compact implementation of the Thrift protocol driver."""
 
-    def __init__(self, trans, decode_response=True, strict_decode=False):
+    def __init__(self, trans: TAsyncTransportBase,
+                 decode_response: bool = True,
+                 strict_decode: bool = False) -> None:
         TAsyncProtocolBase.__init__(self, trans)
         self._init_state(decode_response, strict_decode)
 
-    async def _read_size(self):
+    async def _read_size(self) -> int:
         result = await read_varint(self.trans)
         if result < 0:
             raise TException("Length < 0")
         return result
 
-    async def read_message_begin(self):
+    async def read_message_begin(self) -> tuple[str, int, int]:
         proto_id = await self._read_ubyte()
         if proto_id != self.PROTOCOL_ID:
             raise TProtocolException(
@@ -55,13 +62,13 @@ class TAsyncCompactProtocol(_TCompactProtocolBase, TAsyncProtocolBase):
                 TProtocolException.BAD_VERSION,
                 f'Bad version: {version} (expect {self.VERSION})')
         seqid = await read_varint(self.trans)
-        name = await self._read_string()
+        name = cast(str, await self._read_string())
         return name, type, seqid
 
-    async def read_message_end(self):  # TAsyncClient expects coroutine
+    async def read_message_end(self) -> None:  # TAsyncClient expects coroutine
         assert len(self._structs) == 0
 
-    async def _read_field_begin(self):
+    async def _read_field_begin(self) -> tuple[None, int, int]:
         type = await self._read_ubyte()
         if type & 0x0f == TType.STOP:
             return None, 0, 0
@@ -81,7 +88,7 @@ class TAsyncCompactProtocol(_TCompactProtocolBase, TAsyncProtocolBase):
 
         return None, self._get_ttype(type), fid
 
-    async def _read_map_begin(self):
+    async def _read_map_begin(self) -> tuple[int, int, int]:
         size = await self._read_size()
         types = 0
         if size > 0:
@@ -90,7 +97,7 @@ class TAsyncCompactProtocol(_TCompactProtocolBase, TAsyncProtocolBase):
         ktype = self._get_ttype(types >> 4)
         return ktype, vtype, size
 
-    async def _read_collection_begin(self):
+    async def _read_collection_begin(self) -> tuple[int, int]:
         size_type = await self._read_ubyte()
         size = size_type >> 4
         type = self._get_ttype(size_type)
@@ -98,27 +105,27 @@ class TAsyncCompactProtocol(_TCompactProtocolBase, TAsyncProtocolBase):
             size = await self._read_size()
         return type, size
 
-    async def _read_byte(self):
+    async def _read_byte(self) -> int:
         result, = unpack('!b', await self.trans.read(1))
         return result
 
-    async def _read_ubyte(self):
+    async def _read_ubyte(self) -> int:
         result, = unpack('!B', await self.trans.read(1))
         return result
 
-    async def _read_int(self):
+    async def _read_int(self) -> int:
         return from_zig_zag(await read_varint(self.trans))
 
-    async def _read_double(self):
+    async def _read_double(self) -> float:
         buff = await self.trans.read(8)
         val, = unpack('<d', buff)
         return val
 
-    async def _read_binary(self):
+    async def _read_binary(self) -> bytes:
         length = await self._read_size()
         return await self.trans.read(length)
 
-    async def _read_string(self):
+    async def _read_string(self) -> str | bytes:
         length = await self._read_size()
         byte_payload = await self.trans.read(length)
 
@@ -130,14 +137,14 @@ class TAsyncCompactProtocol(_TCompactProtocolBase, TAsyncProtocolBase):
                     raise
         return byte_payload
 
-    async def _read_bool(self):
+    async def _read_bool(self) -> bool:
         if self._bool_value is not None:
             result = self._bool_value
             self._bool_value = None
             return result
         return (await self._read_byte()) == CompactType.TRUE
 
-    async def read_struct(self, obj):
+    async def read_struct(self, obj: TPayload) -> None:
         self._read_struct_begin()
         while True:
             fname, ftype, fid = await self._read_field_begin()
@@ -167,7 +174,7 @@ class TAsyncCompactProtocol(_TCompactProtocolBase, TAsyncProtocolBase):
             self._read_field_end()
         self._read_struct_end()
 
-    async def _read_val(self, ttype, spec: Any = None):
+    async def _read_val(self, ttype: int, spec: Any = None) -> Any:
         if ttype == TType.BOOL:
             return await self._read_bool()
 
@@ -244,7 +251,7 @@ class TAsyncCompactProtocol(_TCompactProtocolBase, TAsyncProtocolBase):
             await self.read_struct(obj)
             return obj
 
-    async def skip(self, ttype):
+    async def skip(self, ttype: int) -> None:
         if ttype == TType.STOP:
             raise TProtocolException(
                 TProtocolException.INVALID_DATA,
@@ -303,11 +310,14 @@ class TAsyncCompactProtocol(_TCompactProtocolBase, TAsyncProtocolBase):
 
 
 class TAsyncCompactProtocolFactory:
-    def __init__(self, decode_response=True, strict_decode=False):
+    def __init__(self, decode_response: bool = True,
+                 strict_decode: bool = False) -> None:
         self.decode_response = decode_response
         self.strict_decode = strict_decode
 
-    def get_protocol(self, trans):
+    def get_protocol(
+        self, trans: TAsyncTransportBase
+    ) -> TAsyncCompactProtocol:
         return TAsyncCompactProtocol(
             trans,
             decode_response=self.decode_response,
