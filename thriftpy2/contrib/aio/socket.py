@@ -8,6 +8,8 @@ import ssl
 import struct
 import sys
 from asyncio import get_running_loop
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from thriftpy2.transport import TTransportException
 from thriftpy2.transport._ssl import (
@@ -25,13 +27,17 @@ MAC_OR_BSD = sys.platform == 'darwin' or sys.platform.startswith('freebsd')
 class TAsyncSocket(TAsyncTransportBase):
     """Socket implementation for client side."""
 
-    def __init__(self, host=None, port=None, unix_socket=None,
-                 sock=None, socket_family=socket.AF_INET,
-                 socket_timeout: int | None = 3000,
-                 connect_timeout: int | None = None,
-                 ssl_context=None, validate=True,
-                 cafile=None, capath=None, certfile=None, keyfile=None,
-                 ciphers=DEFAULT_CIPHERS):
+    def __init__(self, host: str | None = None, port: int | None = None,
+                 unix_socket: str | None = None,
+                 sock: socket.socket | None = None,
+                 socket_family: socket.AddressFamily = socket.AF_INET,
+                 socket_timeout: float | None = 3000,
+                 connect_timeout: float | None = None,
+                 ssl_context: ssl.SSLContext | None = None,
+                 validate: bool = True,
+                 cafile: str | None = None, capath: str | None = None,
+                 certfile: str | None = None, keyfile: str | None = None,
+                 ciphers: str | None = DEFAULT_CIPHERS) -> None:
         """Initialize a TSocket
 
         TSocket can be initialized in 3 ways:
@@ -109,7 +115,7 @@ class TAsyncSocket(TAsyncTransportBase):
             self.ssl_context = None
             self.server_hostname = None
 
-    def _init_sock(self):
+    def _init_sock(self) -> None:
         if self.unix_socket:
             _sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         else:
@@ -123,10 +129,10 @@ class TAsyncSocket(TAsyncTransportBase):
 
         self.raw_sock = _sock
 
-    def set_handle(self, sock):
+    def set_handle(self, sock: socket.socket) -> None:
         self.raw_sock = sock
 
-    def set_timeout(self, ms):
+    def set_timeout(self, ms: float | None) -> None:
         """Backward compat api, will bind the timeout to both connect_timeout
         and socket_timeout.
         """
@@ -136,10 +142,10 @@ class TAsyncSocket(TAsyncTransportBase):
         if self.raw_sock is not None:
             self.raw_sock.settimeout(self.socket_timeout)
 
-    def is_open(self):
+    def is_open(self) -> bool:
         return bool(self.raw_sock)
 
-    async def open(self):
+    async def open(self) -> None:
         self._init_sock()
         raw_sock = self.raw_sock
         assert raw_sock is not None
@@ -159,7 +165,7 @@ class TAsyncSocket(TAsyncTransportBase):
             if self.socket_timeout:
                 raw_sock.settimeout(self.socket_timeout)
 
-            kwargs = {'sock': raw_sock, 'ssl': self.ssl_context}
+            kwargs: dict[str, Any] = {'sock': raw_sock, 'ssl': self.ssl_context}
             if self.server_hostname:
                 kwargs['server_hostname'] = self.server_hostname
 
@@ -173,7 +179,7 @@ class TAsyncSocket(TAsyncTransportBase):
                 type=TTransportException.NOT_OPEN,
                 message=f"Could not connect to {addr}")
 
-    async def read(self, sz):
+    async def read(self, sz: int) -> bytes:
         try:
             buff = await asyncio.wait_for(
                 self.reader.read(sz),
@@ -196,13 +202,13 @@ class TAsyncSocket(TAsyncTransportBase):
                                       message='TSocket read 0 bytes')
         return buff
 
-    def write(self, buf):
+    def write(self, buf: bytes) -> None:
         self.writer.write(buf)
 
-    async def flush(self):
+    async def flush(self) -> None:
         await asyncio.wait_for(self.writer.drain(), self.connect_timeout)
 
-    def close(self):
+    def close(self) -> None:
         if not self.raw_sock:
             return
 
@@ -217,11 +223,14 @@ class TAsyncSocket(TAsyncTransportBase):
 class TAsyncServerSocket:
     """Socket implementation for server side."""
 
-    def __init__(self, host=None, port=None, unix_socket=None,
-                 socket_family=socket.AF_INET,
-                 client_timeout: int | None = 3000,
-                 backlog=128, ssl_context=None, certfile=None, keyfile=None,
-                 ciphers=RESTRICTED_SERVER_CIPHERS):
+    def __init__(self, host: str | None = None, port: int | None = None,
+                 unix_socket: str | None = None,
+                 socket_family: socket.AddressFamily = socket.AF_INET,
+                 client_timeout: float | None = 3000,
+                 backlog: int = 128,
+                 ssl_context: ssl.SSLContext | None = None,
+                 certfile: str | None = None, keyfile: str | None = None,
+                 ciphers: str | None = RESTRICTED_SERVER_CIPHERS) -> None:
         """Initialize a TServerSocket
 
         TSocket can be initialized in 2 ways:
@@ -271,7 +280,7 @@ class TAsyncServerSocket:
         else:
             self.ssl_context = None
 
-    def _init_sock(self):
+    def _init_sock(self) -> None:
         if self.unix_socket:
             # try remove the sock file it already exists
             _sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -297,14 +306,16 @@ class TAsyncServerSocket:
         _sock.settimeout(None)
         self.raw_sock = _sock
 
-    def listen(self):
+    def listen(self) -> None:
         self._init_sock()
 
         addr = self.unix_socket or (self.host, self.port)
         self.raw_sock.bind(addr)
         self.raw_sock.listen(self.backlog)
 
-    async def accept(self, callback):
+    async def accept(
+        self, callback: Callable[[StreamHandler], Awaitable[None]]
+    ) -> asyncio.AbstractServer:
         server = await self.sock_factory(
             self._create_client_connected_cb(callback),
             sock=self.raw_sock,
@@ -312,9 +323,13 @@ class TAsyncServerSocket:
         )
         return server
 
-    def _create_client_connected_cb(self, callback):
+    def _create_client_connected_cb(
+        self, callback: Callable[[StreamHandler], Awaitable[None]]
+    ) -> Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]:
 
-        async def client_connected_cb(reader, writer):
+        async def client_connected_cb(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
             try:
                 await callback(
                     StreamHandler(reader, writer, self.client_timeout))
@@ -323,7 +338,7 @@ class TAsyncServerSocket:
 
         return client_connected_cb
 
-    def close(self):
+    def close(self) -> None:
         if not self.raw_sock:
             return
 
@@ -335,7 +350,9 @@ class TAsyncServerSocket:
 
 
 class StreamHandler(TAsyncTransportBase):
-    def __init__(self, reader, writer, timeout=None):
+    def __init__(self, reader: asyncio.StreamReader,
+                 writer: asyncio.StreamWriter,
+                 timeout: float | None = None) -> None:
         """
         @param timeout  idle timeout in seconds for read and flush, None
             means wait forever.
@@ -343,7 +360,7 @@ class StreamHandler(TAsyncTransportBase):
         self.reader, self.writer = reader, writer
         self.timeout = timeout
 
-    async def read(self, sz):
+    async def read(self, sz: int) -> bytes:
         try:
             buff = await asyncio.wait_for(self.reader.read(sz), self.timeout)
         except asyncio.TimeoutError:
@@ -366,10 +383,10 @@ class StreamHandler(TAsyncTransportBase):
                                       message='TSocket read 0 bytes')
         return buff
 
-    def write(self, buf):
+    def write(self, buf: bytes) -> None:
         self.writer.write(buf)
 
-    async def flush(self):
+    async def flush(self) -> None:
         try:
             await asyncio.wait_for(self.writer.drain(), self.timeout)
         except asyncio.TimeoutError:
@@ -379,11 +396,11 @@ class StreamHandler(TAsyncTransportBase):
             raise TTransportException(type=TTransportException.TIMED_OUT,
                                       message='TSocket write timed out')
 
-    def close(self):
+    def close(self) -> None:
         try:
             self.writer.close()
         except (socket.error, OSError):
             pass
 
-    async def open(self):
+    async def open(self) -> None:
         pass

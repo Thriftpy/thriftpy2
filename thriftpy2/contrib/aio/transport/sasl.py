@@ -19,8 +19,12 @@
 
 # Async counterpart of thriftpy2.transport.sasl.TSaslClientTransport.
 
+from __future__ import annotations
+
 import struct
+from collections.abc import Callable
 from io import BytesIO
+from typing import Any
 
 from thriftpy2.transport import TTransportException
 
@@ -34,7 +38,8 @@ class TAsyncSaslClientTransport(TAsyncTransportBase):
     ERROR = 4
     COMPLETE = 5
 
-    def __init__(self, sasl_client_factory, mechanism, trans):
+    def __init__(self, sasl_client_factory: Callable[[], Any],
+                 mechanism: str, trans: TAsyncTransportBase) -> None:
         """
         @param sasl_client_factory: a callable that returns a new sasl.Client object
         @param mechanism: the SASL mechanism (e.g. "GSSAPI")
@@ -42,16 +47,16 @@ class TAsyncSaslClientTransport(TAsyncTransportBase):
         """
         self._trans = trans
         self.sasl_client_factory = sasl_client_factory
-        self.sasl = None
+        self.sasl: Any = None
         self.mechanism = mechanism
         self._wbuf = BytesIO()
         self._rbuf = BytesIO(b'')
-        self.encode = None
+        self.encode: bool | None = None
 
-    def is_open(self):
+    def is_open(self) -> bool:
         return self._trans.is_open()
 
-    async def open(self):
+    async def open(self) -> None:
         if not self.is_open():
             await self._trans.open()
 
@@ -84,7 +89,8 @@ class TAsyncSaslClientTransport(TAsyncTransportBase):
                                           message=f"Bad SASL result: {self.sasl.getError()}")
             await self._send_message(self.OK, response)
 
-    async def _send_message(self, status, body):
+    async def _send_message(self, status: int,
+                            body: bytes | str | None) -> None:
         # Depending on the SASL library, the mechanism name and the initial
         # response may come back as str or None instead of bytes.
         if body is None:
@@ -95,7 +101,7 @@ class TAsyncSaslClientTransport(TAsyncTransportBase):
         self._trans.write(header + body)
         await self._trans.flush()
 
-    async def _recv_sasl_message(self):
+    async def _recv_sasl_message(self) -> tuple[int, bytes]:
         header = await readall(self._trans.read, 5)
         status, length = struct.unpack(">BI", header)
         if length > 0:
@@ -104,10 +110,10 @@ class TAsyncSaslClientTransport(TAsyncTransportBase):
             payload = b""
         return status, payload
 
-    def write(self, buf):
+    def write(self, buf: bytes) -> None:
         self._wbuf.write(buf)
 
-    async def flush(self):
+    async def flush(self) -> None:
         buffer = self._wbuf.getvalue()
         sasl = self.sasl
         assert sasl is not None
@@ -134,7 +140,7 @@ class TAsyncSaslClientTransport(TAsyncTransportBase):
         await self._trans.flush()
         self._wbuf = BytesIO()
 
-    def _flush_encoded(self, buffer):
+    def _flush_encoded(self, buffer: bytes) -> None:
         # sasl.encode() does the encoding and adds the length header, so nothing
         # to do but call it and write the result.
         sasl = self.sasl
@@ -145,12 +151,12 @@ class TAsyncSaslClientTransport(TAsyncTransportBase):
                                       message=sasl.getError())
         self._trans.write(encoded)
 
-    def _flush_plain(self, buffer):
+    def _flush_plain(self, buffer: bytes) -> None:
         # With QOP auth, sasl.encode() passes data through without adding a
         # length header, so we frame it ourselves.
         self._trans.write(struct.pack(">I", len(buffer)) + buffer)
 
-    async def read(self, sz):
+    async def read(self, sz: int) -> bytes:
         ret = self._rbuf.read(sz)
         # A thrift message may span multiple SASL frames, so keep reading
         # frames until we have the requested amount of data. The protocol
@@ -169,7 +175,7 @@ class TAsyncSaslClientTransport(TAsyncTransportBase):
             ret += chunk
         return ret
 
-    async def _read_frame(self):
+    async def _read_frame(self) -> None:
         header = await readall(self._trans.read, 4)
         (length,) = struct.unpack(">I", header)
         if self.encode:
@@ -188,7 +194,7 @@ class TAsyncSaslClientTransport(TAsyncTransportBase):
             decoded = await readall(self._trans.read, length)
         self._rbuf = BytesIO(decoded)
 
-    def close(self):
+    def close(self) -> None:
         self._trans.close()
         self.sasl = None
         self.encode = None
@@ -197,7 +203,8 @@ class TAsyncSaslClientTransport(TAsyncTransportBase):
 
 
 class TAsyncSaslClientTransportFactory:
-    def __init__(self, sasl_client_factory, mechanism):
+    def __init__(self, sasl_client_factory: Callable[[], Any],
+                 mechanism: str) -> None:
         """
         @param sasl_client_factory: a callable that returns a new sasl.Client object
         @param mechanism: the SASL mechanism (e.g. "GSSAPI")
@@ -205,6 +212,8 @@ class TAsyncSaslClientTransportFactory:
         self.sasl_client_factory = sasl_client_factory
         self.mechanism = mechanism
 
-    def get_transport(self, trans):
+    def get_transport(
+        self, trans: TAsyncTransportBase
+    ) -> TAsyncSaslClientTransport:
         return TAsyncSaslClientTransport(
             self.sasl_client_factory, self.mechanism, trans)

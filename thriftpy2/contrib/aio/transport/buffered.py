@@ -1,4 +1,7 @@
+from __future__ import annotations
+
 from io import BytesIO
+from typing import Any, cast
 
 from .base import TAsyncTransportBase
 
@@ -11,22 +14,23 @@ class TAsyncBufferedTransport(TAsyncTransportBase):
     """
     DEFAULT_BUFFER = 4096
 
-    def __init__(self, trans, buf_size=DEFAULT_BUFFER):
+    def __init__(self, trans: TAsyncTransportBase,
+                 buf_size: int = DEFAULT_BUFFER) -> None:
         self._trans = trans
         self._wbuf = BytesIO()
         self._rbuf = BytesIO(b"")
         self._buf_size = buf_size
 
-    def is_open(self):
+    def is_open(self) -> bool:
         return self._trans.is_open()
 
-    async def open(self):
+    async def open(self) -> None:
         return await self._trans.open()
 
-    def close(self):
+    def close(self) -> None:
         return self._trans.close()
 
-    async def _read(self, sz):
+    async def _read(self, sz: int) -> bytes:
         ret = self._rbuf.read(sz)
 
         rest_len = sz - len(ret)
@@ -41,20 +45,22 @@ class TAsyncBufferedTransport(TAsyncTransportBase):
         self._rbuf = BytesIO(buf)
         return ret
 
-    def write(self, buf):
+    def write(self, buf: bytes) -> None:
         self._wbuf.write(buf)
 
-    async def flush(self):
+    async def flush(self) -> None:
         out = self._wbuf.getvalue()
         # reset wbuf before write/flush to preserve state on underlying failure
         self._wbuf = BytesIO()
         self._trans.write(out)
         await self._trans.flush()
 
-    def getvalue(self):
-        return self._trans.getvalue()
+    def getvalue(self) -> bytes:
+        return cast(Any, self._trans).getvalue()
 
 
 class TAsyncBufferedTransportFactory:
-    def get_transport(self, trans):
+    def get_transport(
+        self, trans: TAsyncTransportBase
+    ) -> TAsyncBufferedTransport:
         return TAsyncBufferedTransport(trans)

@@ -1,6 +1,8 @@
-from typing import Any
+from __future__ import annotations
 
-from thriftpy2.thrift import TType
+from typing import TYPE_CHECKING, Any
+
+from thriftpy2.thrift import TPayload, TType
 
 from thriftpy2.protocol.exc import TProtocolException
 from thriftpy2.protocol.binary import (
@@ -20,10 +22,14 @@ from thriftpy2.protocol.binary import (
 
 from .base import TAsyncProtocolBase
 
+if TYPE_CHECKING:
+    from ..transport.base import TAsyncTransportBase
+
 BIN_TYPES = (TType.STRING, TType.BINARY)
 
 
-async def read_message_begin(inbuf, strict=True):
+async def read_message_begin(inbuf: TAsyncTransportBase,
+                             strict: bool = True) -> tuple[str, int, int]:
     sz = unpack_i32(await inbuf.read(4))
     if sz < 0:
         version = sz & VERSION_MASK
@@ -49,7 +55,7 @@ async def read_message_begin(inbuf, strict=True):
     return name, type_, seqid
 
 
-async def read_field_begin(inbuf):
+async def read_field_begin(inbuf: TAsyncTransportBase) -> tuple[int, int]:
     f_type = unpack_i8(await inbuf.read(1))
     if f_type == TType.STOP:
         return f_type, 0
@@ -57,21 +63,24 @@ async def read_field_begin(inbuf):
     return f_type, unpack_i16(await inbuf.read(2))
 
 
-async def read_list_begin(inbuf):
+async def read_list_begin(inbuf: TAsyncTransportBase) -> tuple[int, int]:
     e_type = unpack_i8(await inbuf.read(1))
     sz = unpack_i32(await inbuf.read(4))
     return e_type, sz
 
 
-async def read_map_begin(inbuf):
+async def read_map_begin(
+    inbuf: TAsyncTransportBase,
+) -> tuple[int, int, int]:
     k_type = unpack_i8(await inbuf.read(1))
     v_type = unpack_i8(await inbuf.read(1))
     sz = unpack_i32(await inbuf.read(4))
     return k_type, v_type, sz
 
 
-async def read_val(inbuf, ttype, spec: Any = None, decode_response=True,
-                   strict_decode=False, budget=DEFAULT_MAX_DEPTH):
+async def read_val(inbuf: TAsyncTransportBase, ttype: int, spec: Any = None,
+                   decode_response: bool = True, strict_decode: bool = False,
+                   budget: int = DEFAULT_MAX_DEPTH) -> Any:
     if ttype == TType.BOOL:
         return bool(unpack_i8(await inbuf.read(1)))
 
@@ -174,8 +183,10 @@ async def read_val(inbuf, ttype, spec: Any = None, decode_response=True,
         return obj
 
 
-async def read_struct(inbuf, obj, decode_response=True, strict_decode=False,
-                      budget=DEFAULT_MAX_DEPTH):
+async def read_struct(inbuf: TAsyncTransportBase, obj: TPayload,
+                      decode_response: bool = True,
+                      strict_decode: bool = False,
+                      budget: int = DEFAULT_MAX_DEPTH) -> None:
     check_depth(budget, " while reading a Thrift struct")
     budget -= 1
     while True:
@@ -208,7 +219,8 @@ async def read_struct(inbuf, obj, decode_response=True, strict_decode=False,
         setattr(obj, f_name, _buf)
 
 
-async def skip(inbuf, ftype, budget=DEFAULT_MAX_DEPTH):
+async def skip(inbuf: TAsyncTransportBase, ftype: int,
+               budget: int = DEFAULT_MAX_DEPTH) -> None:
     if ftype == TType.BOOL or ftype == TType.BYTE:
         await inbuf.read(1)
 
@@ -257,10 +269,10 @@ async def skip(inbuf, ftype, budget=DEFAULT_MAX_DEPTH):
 class TAsyncBinaryProtocol(TAsyncProtocolBase):
     """Binary implementation of the Thrift protocol driver."""
 
-    def __init__(self, trans,
-                 strict_read=True, strict_write=True,
-                 decode_response=True, strict_decode=False,
-                 max_depth=DEFAULT_MAX_DEPTH):
+    def __init__(self, trans: TAsyncTransportBase,
+                 strict_read: bool = True, strict_write: bool = True,
+                 decode_response: bool = True, strict_decode: bool = False,
+                 max_depth: int = DEFAULT_MAX_DEPTH) -> None:
         TAsyncProtocolBase.__init__(self, trans)
         self.strict_read = strict_read
         self.strict_write = strict_write
@@ -268,45 +280,47 @@ class TAsyncBinaryProtocol(TAsyncProtocolBase):
         self.strict_decode = strict_decode
         self.max_depth = max_depth
 
-    async def skip(self, ttype):
+    async def skip(self, ttype: int) -> None:
         await skip(self.trans, ttype, self.max_depth)
 
-    async def read_message_begin(self):
+    async def read_message_begin(self) -> tuple[str, int, int]:
         api, ttype, seqid = await read_message_begin(
             self.trans, strict=self.strict_read)
         return api, ttype, seqid
 
-    async def read_message_end(self):
+    async def read_message_end(self) -> None:
         pass
 
-    def write_message_begin(self, name, ttype, seqid):
+    def write_message_begin(self, name: str, ttype: int, seqid: int) -> None:
         write_message_begin(
             self.trans, name, ttype,
             seqid, strict=self.strict_write
         )
 
-    def write_message_end(self):
+    def write_message_end(self) -> None:
         pass
 
-    async def read_struct(self, obj):
+    async def read_struct(self, obj: TPayload) -> None:
         return await read_struct(self.trans, obj, self.decode_response,
                                  self.strict_decode, self.max_depth)
 
-    def write_struct(self, obj):
+    def write_struct(self, obj: TPayload) -> None:
         write_val(self.trans, TType.STRUCT, obj, budget=self.max_depth)
 
 
 class TAsyncBinaryProtocolFactory:
-    def __init__(self, strict_read=True, strict_write=True,
-                 decode_response=True, strict_decode=False,
-                 max_depth=DEFAULT_MAX_DEPTH):
+    def __init__(self, strict_read: bool = True, strict_write: bool = True,
+                 decode_response: bool = True, strict_decode: bool = False,
+                 max_depth: int = DEFAULT_MAX_DEPTH) -> None:
         self.strict_read = strict_read
         self.strict_write = strict_write
         self.decode_response = decode_response
         self.strict_decode = strict_decode
         self.max_depth = max_depth
 
-    def get_protocol(self, trans):
+    def get_protocol(
+        self, trans: TAsyncTransportBase
+    ) -> TAsyncBinaryProtocol:
         return TAsyncBinaryProtocol(
             trans,
             self.strict_read,

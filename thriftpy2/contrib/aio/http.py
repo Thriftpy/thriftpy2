@@ -127,9 +127,9 @@ class TAsyncHttpClient(TAsyncTransportBase):
 
         self._wbuf = BytesIO()
         self._rbuf = BytesIO()
-        self._session = None
+        self._session: aiohttp.ClientSession | None = None
         self._http_header_factory = http_header_factory or TAsyncHttpHeaderFactory()
-        self._timeout = None
+        self._timeout: float | None = None
         self._ssl_context = ssl_context
         if timeout:
             self.set_timeout(timeout)
@@ -234,8 +234,9 @@ class TAsyncHttpClient(TAsyncTransportBase):
 class TAsyncHttpServer:
     """Async HTTP server based on aiohttp.web."""
 
-    def __init__(self, processor, host, port, iprot_factory,
-                 ssl_context=None):
+    def __init__(self, processor: TAsyncProcessor, host: str, port: int,
+                 iprot_factory: TAsyncProtocolFactory,
+                 ssl_context: ssl.SSLContext | None = None) -> None:
         """Initialize the async HTTP server.
 
         @param processor: The TAsyncProcessor to handle requests.
@@ -249,12 +250,12 @@ class TAsyncHttpServer:
         self.port = port
         self.iprot_factory = iprot_factory
         self.ssl_context = ssl_context
-        self._app = None
-        self._runner = None
-        self._site = None
-        self._stop_event = None
+        self._app: web.Application | None = None
+        self._runner: web.AppRunner | None = None
+        self._site: web.TCPSite | None = None
+        self._stop_event: asyncio.Event | None = None
 
-    async def _handle_request(self, request):
+    async def _handle_request(self, request: web.Request) -> web.Response:
         """Handle incoming HTTP POST request."""
         if request.method != 'POST':
             return web.Response(status=405, text='Method Not Allowed')
@@ -286,7 +287,7 @@ class TAsyncHttpServer:
                 text=f'Internal Server Error: {e}'
             )
 
-    async def serve(self):
+    async def serve(self) -> None:
         """Start the HTTP server."""
         self._app = web.Application()
         self._app.router.add_post('/{path:.*}', self._handle_request)
@@ -312,7 +313,7 @@ class TAsyncHttpServer:
         finally:
             await self._cleanup()
 
-    async def close(self):
+    async def close(self) -> None:
         """Close the HTTP server."""
         if self._stop_event is not None:
             # serve() is running; signal it to stop and clean up itself.
@@ -320,7 +321,7 @@ class TAsyncHttpServer:
         else:
             await self._cleanup()
 
-    async def _cleanup(self):
+    async def _cleanup(self) -> None:
         if self._runner:
             await self._runner.cleanup()
         self._runner = None
