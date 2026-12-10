@@ -183,7 +183,7 @@ class TAsyncSocket(TAsyncTransportBase):
         try:
             buff = await asyncio.wait_for(
                 self.reader.read(sz),
-                self.connect_timeout
+                self.socket_timeout
             )
         except socket.error as e:
             if e.errno == errno.ECONNRESET and MAC_OR_BSD:
@@ -206,7 +206,7 @@ class TAsyncSocket(TAsyncTransportBase):
         self.writer.write(buf)
 
     async def flush(self) -> None:
-        await asyncio.wait_for(self.writer.drain(), self.connect_timeout)
+        await asyncio.wait_for(self.writer.drain(), self.socket_timeout)
 
     def close(self) -> None:
         if not self.raw_sock:
