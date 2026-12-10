@@ -115,6 +115,30 @@ def test_unpack_binary():
     assert '你好世界'.encode("utf-8") == proto._read_val(TType.STRING)
 
 
+def test_pack_binary_str():
+    # A str value is written as its utf-8 encoding, so the length prefix
+    # must count bytes, not characters.
+    b, proto = gen_proto()
+    proto._write_val(TType.BINARY, "你好世界")
+    assert "0c e4 bd a0 e5 a5 bd e4 b8 96 e7 95 8c" == hexlify(b.getvalue())
+
+
+def test_write_struct_with_str_binary_field():
+    class TBinaryPkg(TPayload):
+        thrift_spec = {
+            1: (TType.BINARY, "data", False),
+            2: (TType.I32, "id", False),
+        }
+        default_spec = [("data", None), ("id", None)]
+
+    b = BytesIO()
+    compact.TCompactProtocol(b).write_struct(TBinaryPkg(data="你好", id=7))
+
+    obj = TBinaryPkg()
+    compact.TCompactProtocol(BytesIO(b.getvalue())).read_struct(obj)
+    assert obj == TBinaryPkg(data="你好".encode("utf-8"), id=7)
+
+
 def test_strict_decode():
     b, proto = gen_proto(b'\x0c\xe4\xbd\xa0\xe5\xa5\x00'
                          b'\xbd\xe4\xb8\x96\xe7\x95\x8c')

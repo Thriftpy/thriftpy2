@@ -34,6 +34,25 @@ async def test_strict_decode():
 
 
 @pytest.mark.asyncio
+async def test_write_struct_with_str_binary_field():
+    class TBinaryPkg(TPayload):
+        thrift_spec = {
+            1: (TType.BINARY, "data", False),
+            2: (TType.I32, "id", False),
+        }
+        default_spec = [("data", None), ("id", None)]
+
+    b = BytesIO()
+    compact.TAsyncCompactProtocol(b).write_struct(
+        TBinaryPkg(data="你好", id=7))
+
+    _, proto = gen_proto(b.getvalue())
+    obj = TBinaryPkg()
+    await proto.read_struct(obj)
+    assert obj == TBinaryPkg(data="你好".encode("utf-8"), id=7)
+
+
+@pytest.mark.asyncio
 async def test_read_struct_skips_map_with_mismatched_key_type():
     b = BytesIO()
     compact.TAsyncCompactProtocol(b).write_struct(
