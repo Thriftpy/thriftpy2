@@ -238,9 +238,9 @@ class _TCompactProtocolBase:
         self.trans.write(pack('<d', dub))
 
     def _write_binary(self, b):
-        self._write_size(len(b))
         if isinstance(b, str):
-            b = b.encode()
+            b = b.encode('utf-8')
+        self._write_size(len(b))
         self.trans.write(b)
 
     def _write_string(self, s):
