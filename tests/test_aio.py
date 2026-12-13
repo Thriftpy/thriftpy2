@@ -6,13 +6,14 @@ import sys
 import threading
 import time
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 import thriftpy2
 from thriftpy2.contrib.aio.protocol import (TAsyncBinaryProtocolFactory,
                                             TAsyncCompactProtocolFactory)
+from thriftpy2.contrib.aio.socket import TAsyncSocket
 from thriftpy2.contrib.aio.transport import (TAsyncBufferedTransportFactory,
                                              TAsyncFramedTransportFactory)
 from thriftpy2.rpc import make_aio_client, make_aio_server
@@ -437,6 +438,32 @@ async def test_client_connect_timeout():
             connect_timeout=1000
         )
         await c.hello('test')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["read", "flush"])
+@pytest.mark.parametrize("socket_timeout,connect_timeout", [(None, 10), (10, 1000)])
+async def test_client_socket_io_timeout(operation, socket_timeout, connect_timeout):
+    sock = TAsyncSocket(socket_timeout=socket_timeout, connect_timeout=connect_timeout)
+
+    async def delayed_io(*args):
+        await asyncio.sleep(0.1)
+        return b"x"
+
+    if operation == "read":
+        sock.reader = AsyncMock(spec=asyncio.StreamReader)
+        sock.reader.read.side_effect = delayed_io
+        io = sock.read(1)
+    else:
+        sock.writer = AsyncMock(spec=asyncio.StreamWriter)
+        sock.writer.drain.side_effect = delayed_io
+        io = sock.flush()
+
+    if socket_timeout is None:
+        await io
+    else:
+        with pytest.raises(asyncio.TimeoutError):
+            await io
 
 
 class TestDeprecatedTimeoutKwarg:
