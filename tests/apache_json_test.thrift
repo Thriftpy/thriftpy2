@@ -29,10 +29,7 @@ struct Test {
     22: list<binary> tlist_of_binary,
     23: set<binary> tset_of_binary,
     24: map<binary,binary> tbin2bin,
-}
-
-struct Measurements {
-    1: map<double, double> values
+    25: optional map<double, double> tmap_of_double2double,
 }
 
 service TestService {

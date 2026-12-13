@@ -135,14 +135,14 @@ def test_read_map_of_doubles(streaming):
         TEST_DIR / "apache_json_test.thrift",
         module_name="test_thrift"
     )
-    payload = b'[1,"test",1,0,{"1":{"map":["dbl","dbl",1,{"1.5":2.75}]}}]'
+    payload = b'[1,"test",1,0,{"25":{"map":["dbl","dbl",1,{"1.5":2.75}]}}]'
     trans = TFileObjectTransport(BytesIO(payload)) if streaming else TMemoryBuffer(payload)
     reader = TApacheJSONProtocol(trans)
     reader.read_message_begin()
-    obj = test_thrift.Measurements()
+    obj = test_thrift.Test()
     reader.read_struct(obj)
-    assert obj.values == {1.5: 2.75}
-    assert isinstance(obj.values[1.5], float)
+    assert obj.tmap_of_double2double == {1.5: 2.75}
+    assert isinstance(obj.tmap_of_double2double[1.5], float)
 
 
 def test_streaming_parse_backslash_string():
