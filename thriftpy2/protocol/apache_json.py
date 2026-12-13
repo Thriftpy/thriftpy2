@@ -216,6 +216,8 @@ class TApacheJSONProtocol(TProtocolBase):
         # if the result is a python type, return it:
         if data is None:
             return None
+        if base_type == TType.DOUBLE:
+            return float(data)
         if isinstance(data, (str, int, float, bool)):
             if base_type in (TType.I08, TType.I16, TType.I32, TType.I64):
                 return int(data)
