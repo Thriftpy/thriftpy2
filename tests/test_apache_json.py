@@ -131,15 +131,15 @@ def test_thrift_transport():
 
 @pytest.mark.parametrize("streaming", [False, True])
 def test_read_map_of_doubles(streaming):
-    class Measurements(thriftpy2.thrift.TPayload):
-        thrift_spec = {1: (TType.MAP, "values", (TType.DOUBLE, TType.DOUBLE), False)}
-        default_spec = [("values", None)]
-
+    test_thrift = thriftpy2.load(
+        TEST_DIR / "apache_json_test.thrift",
+        module_name="test_thrift"
+    )
     payload = b'[1,"test",1,0,{"1":{"map":["dbl","dbl",1,{"1.5":2.75}]}}]'
     trans = TFileObjectTransport(BytesIO(payload)) if streaming else TMemoryBuffer(payload)
     reader = TApacheJSONProtocol(trans)
     reader.read_message_begin()
-    obj = Measurements()
+    obj = test_thrift.Measurements()
     reader.read_struct(obj)
     assert obj.values == {1.5: 2.75}
     assert isinstance(obj.values[1.5], float)

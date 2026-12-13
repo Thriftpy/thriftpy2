@@ -31,6 +31,10 @@ struct Test {
     24: map<binary,binary> tbin2bin,
 }
 
+struct Measurements {
+    1: map<double, double> values
+}
+
 service TestService {
     // Testing Service that just returns what you give it
     Test test(1: Test test);
