@@ -13,14 +13,16 @@ cdef class TCyBuffer(object):
         void clean(self)
         int write(self, int sz, const char *value)
         int grow(self, int min_size)
-        read_trans(self, trans, int sz, char *out)
+        int read_trans(self, trans, int sz, char *out) except -3
 
 
 cdef class CyTransportBase(object):
     cdef object trans
 
-    cdef c_read(self, int sz, char* out)
-    cdef c_write(self, const char* data, int sz)
-    cdef c_flush(self)
+    # These return C ints so the protocol hot paths never box a result,
+    # failures are reported by raising.
+    cdef int c_read(self, int sz, char* out) except -1
+    cdef int c_write(self, const char* data, int sz) except -1
+    cdef int c_flush(self) except -1
 
     cdef get_string(self, int sz)

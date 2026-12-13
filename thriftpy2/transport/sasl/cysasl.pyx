@@ -102,9 +102,9 @@ cdef class TCySaslClientTransport(CyTransportBase):
 
     def write(self, bytes data):
         cdef int sz = len(data)
-        return self.c_write(data, sz)
+        self.c_write(data, sz)
 
-    cdef c_write(self, const char *data, int sz):
+    cdef int c_write(self, const char *data, int sz) except -1:
         cdef:
             int cap = self.__wbuf.buf_size - self.__wbuf.data_size
             int r
@@ -115,11 +115,12 @@ cdef class TCySaslClientTransport(CyTransportBase):
         r = self.__wbuf.write(sz, data)
         if r == -1:
             raise MemoryError("Write to buffer error")
+        return 0
 
     def flush(self):
-        return self.c_flush()
+        self.c_flush()
 
-    cdef c_flush(self):
+    cdef int c_flush(self) except -1:
         cdef bytes data
         if self.__wbuf.data_size > 0:
             data = self.__wbuf.buf[:self.__wbuf.data_size]
@@ -146,6 +147,7 @@ cdef class TCySaslClientTransport(CyTransportBase):
 
             self.trans.flush()
             self.__wbuf.clean()
+        return 0
 
     def _flush_encoded(self, buffer):
         # sasl.encode() does the encoding and adds the length header, so nothing
@@ -170,7 +172,7 @@ cdef class TCySaslClientTransport(CyTransportBase):
     def read(self, sz):
         return self.get_string(sz)
 
-    cdef c_read(self, int sz, char* out):
+    cdef int c_read(self, int sz, char* out) except -1:
         cdef:
             bytes ret = b""
             int orig_sz = sz
