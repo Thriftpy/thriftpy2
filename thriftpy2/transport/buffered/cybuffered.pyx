@@ -40,15 +40,15 @@ cdef class TCyBufferedTransport(CyTransportBase):
 
     def write(self, bytes data):
         cdef int sz = len(data)
-        return self.c_write(data, sz)
+        self.c_write(data, sz)
 
     def read(self, int sz):
         return self.get_string(sz)
 
     def flush(self):
-        return self.c_flush()
+        self.c_flush()
 
-    cdef c_write(self, const char *data, int sz):
+    cdef int c_write(self, const char *data, int sz) except -1:
         cdef:
             int cap = self.wbuf.buf_size - self.wbuf.data_size
             int r
@@ -59,32 +59,36 @@ cdef class TCyBufferedTransport(CyTransportBase):
         r = self.wbuf.write(sz, data)
         if r == -1:
             raise MemoryError("Write to buffer error")
+        return 0
 
-    cdef c_read(self, int sz, char* out):
+    cdef int c_read(self, int sz, char* out) except? -1:
         if sz <= 0:
             return 0
 
         self.read_trans(sz, out)
         return sz
 
-    cdef read_trans(self, int sz, char *out):
+    cdef int read_trans(self, int sz, char *out) except -1:
         cdef int i = self.rbuf.read_trans(self.trans, sz, out)
         if i == -1:
             raise TTransportException(TTransportException.END_OF_FILE,
                                       "End of file reading from transport")
         elif i == -2:
             raise MemoryError("grow read buffer fail")
+        return 0
 
-    cdef c_flush(self):
+    cdef int c_flush(self) except -1:
         self.c_dump_wbuf()
         self.trans.flush()
+        return 0
 
-    cdef c_dump_wbuf(self):
+    cdef int c_dump_wbuf(self) except -1:
         cdef bytes data
         if self.wbuf.data_size > 0:
             data = self.wbuf.buf[:self.wbuf.data_size]
             self.trans.write(data)
             self.wbuf.clean()
+        return 0
 
     def getvalue(self):
         return self.trans.getvalue()
