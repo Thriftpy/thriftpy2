@@ -107,6 +107,18 @@ def test_unpack_string():
     assert '你好世界' == proto._read_val(TType.STRING)
 
 
+def test_pack_binary():
+    b, proto = gen_proto()
+    proto._write_val(TType.BINARY, "你好世界".encode("utf-8"))
+    assert "0c e4 bd a0 e5 a5 bd e4 b8 96 e7 95 8c" == \
+           hexlify(b.getvalue())
+
+    b1, proto1 = gen_proto()
+    proto1._write_val(TType.BINARY, "你好世界")
+    assert "0c e4 bd a0 e5 a5 bd e4 b8 96 e7 95 8c" == \
+           hexlify(b1.getvalue())
+
+
 def test_unpack_binary():
     b, proto = gen_proto(b'\x0c\xe4\xbd\xa0\xe5\xa5'
                          b'\xbd\xe4\xb8\x96\xe7\x95\x8c')
