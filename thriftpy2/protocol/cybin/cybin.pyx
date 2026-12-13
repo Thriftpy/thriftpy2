@@ -568,8 +568,9 @@ cdef int c_write_val(CyTransportBase buf, TType ttype, val, spec,
         write_buffer(buf, val)
 
     elif ttype == T_STRING:
-        if isinstance(val, str):
-            write_unicode(buf, val)
+        # str subclasses such as StrEnum keep going through their encode
+        if type(val) is str:
+            write_unicode(buf, <str>val)
         elif isinstance(val, bytes):
             write_string(buf, val)
         else:

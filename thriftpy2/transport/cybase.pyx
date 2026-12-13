@@ -111,7 +111,7 @@ cdef class TCyBuffer(object):
 
 
 cdef class CyTransportBase(object):
-    cdef int c_read(self, int sz, char* out) except -1:
+    cdef int c_read(self, int sz, char* out) except? -1:
         return 0
 
     cdef int c_write(self, const char* data, int sz) except -1:

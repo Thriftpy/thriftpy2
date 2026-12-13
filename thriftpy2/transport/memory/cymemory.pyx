@@ -23,7 +23,7 @@ cdef class TCyMemoryBuffer(CyTransportBase):
         if value:
             self.setvalue(value)
 
-    cdef int c_read(self, int sz, char* out) except -1:
+    cdef int c_read(self, int sz, char* out) except? -1:
         if self.buf.data_size < sz:
             raise TTransportException(TTransportException.END_OF_FILE,
                                       "End of file reading from transport")

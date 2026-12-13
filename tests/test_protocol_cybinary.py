@@ -227,6 +227,28 @@ def test_write_unencodable_string():
         p.write_struct(TStr(s="\ud800"))
 
 
+def test_write_str_subclass():
+    import enum
+
+    class Color(str, enum.Enum):
+        RED = "red"
+
+    class Text(str):
+        pass
+
+    for val in (Color.RED, Text("red")):
+        b = TCyMemoryBuffer()
+        proto.write_val(b, TType.STRING, val)
+        assert b.getvalue() == b"\x00\x00\x00\x03red"
+
+
+def test_memory_buffer_negative_read():
+    # -1 is also the error value of c_read, it must not be taken as a
+    # raised exception
+    with pytest.raises(SystemError):
+        TCyMemoryBuffer(b"abc").read(-1)
+
+
 @pytest.mark.parametrize("ttype", [TType.STRING, TType.BINARY])
 def test_read_negative_length(ttype):
     b = TCyMemoryBuffer(b"\xff\xff\xff\xfb")

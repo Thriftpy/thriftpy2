@@ -20,8 +20,10 @@ cdef class CyTransportBase(object):
     cdef object trans
 
     # These return C ints so the protocol hot paths never box a result,
-    # failures are reported by raising.
-    cdef int c_read(self, int sz, char* out) except -1
+    # failures are reported by raising. c_read returns its size, which
+    # may legitimately be -1 when a caller passes it through, so its
+    # error value is not exclusive.
+    cdef int c_read(self, int sz, char* out) except? -1
     cdef int c_write(self, const char* data, int sz) except -1
     cdef int c_flush(self) except -1
 

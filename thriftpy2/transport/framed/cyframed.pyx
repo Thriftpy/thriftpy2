@@ -44,7 +44,7 @@ cdef class TCyFramedTransport(CyTransportBase):
             raise MemoryError("Write to buffer error")
         return 0
 
-    cdef int c_read(self, int sz, char *out) except -1:
+    cdef int c_read(self, int sz, char *out) except? -1:
         if sz <= 0:
             return 0
 

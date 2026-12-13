@@ -172,7 +172,7 @@ cdef class TCySaslClientTransport(CyTransportBase):
     def read(self, sz):
         return self.get_string(sz)
 
-    cdef int c_read(self, int sz, char* out) except -1:
+    cdef int c_read(self, int sz, char* out) except? -1:
         cdef:
             bytes ret = b""
             int orig_sz = sz
