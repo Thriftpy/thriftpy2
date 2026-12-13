@@ -5,7 +5,13 @@ import sys
 from libc.stdlib cimport free, malloc
 from libc.stdint cimport int16_t, int32_t, int64_t
 from libc.string cimport memcpy
-from cpython cimport bool, PyObject_GetBuffer, PyBuffer_Release, PyBUF_ANY_CONTIGUOUS, PyBUF_SIMPLE
+from cpython cimport PyObject_GetBuffer, PyBuffer_Release, PyBUF_ANY_CONTIGUOUS, PyBUF_SIMPLE
+from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_FromStringAndSize
+from cpython.unicode cimport (
+    PyUnicode_AsUTF8AndSize,
+    PyUnicode_AsUTF8String,
+    PyUnicode_DecodeUTF8,
+)
 
 from thriftpy2.thrift import TDecodeException
 from thriftpy2.transport.cybase cimport CyTransportBase, STACK_STRING_LEN
@@ -13,7 +19,10 @@ from thriftpy2.transport.cybase cimport CyTransportBase, STACK_STRING_LEN
 # How deep structs and containers may nest, the outermost struct included,
 # before reading, writing or skipping raises RecursionError instead of
 # overflowing the native stack. Same default as Apache Thrift.
-DEFAULT_MAX_DEPTH = 64
+cdef enum:
+    C_DEFAULT_MAX_DEPTH = 64
+
+DEFAULT_MAX_DEPTH = C_DEFAULT_MAX_DEPTH
 
 
 cdef inline int check_depth(int budget, const char *where) except -1:
@@ -21,6 +30,10 @@ cdef inline int check_depth(int budget, const char *where) except -1:
         raise RecursionError(
             "maximum nesting depth exceeded" + (<bytes>where).decode())
     return 0
+
+
+cdef extern from "Python.h":
+    bint PyUnicode_IS_ASCII(object o)
 
 
 cdef extern from "endian_port.h":
@@ -58,6 +71,16 @@ ctypedef enum TType:
     T_BINARY = 18
 
 BIN_TYPES = (T_BINARY, T_STRING)
+
+
+cdef inline bint is_bin_type(TType ttype) noexcept:
+    return ttype == T_STRING or ttype == T_BINARY
+
+
+cdef inline bint same_type(TType wire_type, TType spec_type) noexcept:
+    # string and binary share a wire type, so they are interchangeable
+    return wire_type == spec_type or (
+        is_bin_type(wire_type) and is_bin_type(spec_type))
 
 
 class ProtocolError(Exception):
@@ -119,7 +142,48 @@ cdef inline int write_double(CyTransportBase buf, double val) except -1:
     return 0
 
 
-cdef inline write_list(CyTransportBase buf, object val, spec, int budget):
+cdef inline int write_string(CyTransportBase buf, bytes val) except -1:
+    cdef int val_len = len(val)
+    write_i32(buf, val_len)
+    buf.c_write(PyBytes_AS_STRING(val), val_len)
+    return 0
+
+
+cdef inline int write_unicode(CyTransportBase buf, str val) except -1:
+    cdef:
+        const char *data
+        Py_ssize_t size
+
+    if PyUnicode_IS_ASCII(val):
+        # an ASCII str already holds its UTF-8 form, no copy is made
+        data = PyUnicode_AsUTF8AndSize(val, &size)
+        write_i32(buf, <int>size)
+        buf.c_write(data, <int>size)
+        return 0
+
+    # Encode into a temporary bytes instead of PyUnicode_AsUTF8AndSize,
+    # which would keep a UTF-8 copy alive on the str object.
+    try:
+        encoded = PyUnicode_AsUTF8String(val)
+    except UnicodeEncodeError:
+        # rejected by write_string with a TypeError, as before
+        encoded = val
+    return write_string(buf, encoded)
+
+
+cdef inline int write_buffer(CyTransportBase buf, val) except -1:
+    cdef Py_buffer in_buffer
+    PyObject_GetBuffer(val, &in_buffer, PyBUF_SIMPLE | PyBUF_ANY_CONTIGUOUS)
+    try:
+        write_i32(buf, in_buffer.len)
+        buf.c_write(<char *>in_buffer.buf, in_buffer.len)
+    finally:
+        PyBuffer_Release(&in_buffer)
+    return 0
+
+
+cdef inline int write_list(CyTransportBase buf, object val, spec,
+                           int budget) except -1:
     cdef TType e_type
     cdef int val_len
 
@@ -137,28 +201,34 @@ cdef inline write_list(CyTransportBase buf, object val, spec, int budget):
     write_i08(buf, e_type)
     write_i32(buf, val_len)
 
-    for e_val in val:
-        c_write_val(buf, e_type, e_val, e_spec, budget)
+    # scalar elements are written in place instead of dispatching on the
+    # type for every element
+    if e_type == T_I32:
+        for e_val in val:
+            write_i32(buf, e_val)
+    elif e_type == T_I64:
+        for e_val in val:
+            write_i64(buf, e_val)
+    elif e_type == T_I16:
+        for e_val in val:
+            write_i16(buf, e_val)
+    elif e_type == T_I08:
+        for e_val in val:
+            write_i08(buf, e_val)
+    elif e_type == T_DOUBLE:
+        for e_val in val:
+            write_double(buf, e_val)
+    elif e_type == T_BOOL:
+        for e_val in val:
+            write_i08(buf, 1 if e_val else 0)
+    else:
+        for e_val in val:
+            c_write_val(buf, e_type, e_val, e_spec, budget)
+    return 0
 
 
-cdef inline write_string(CyTransportBase buf, bytes val):
-    cdef int val_len = len(val)
-    write_i32(buf, val_len)
-
-    buf.c_write(<char*>val, val_len)
-
-
-cdef inline write_buffer(CyTransportBase buf, val):
-    cdef Py_buffer in_buffer
-    PyObject_GetBuffer(val, &in_buffer, PyBUF_SIMPLE | PyBUF_ANY_CONTIGUOUS)
-    try:
-        write_i32(buf, in_buffer.len)
-        buf.c_write(<char *>in_buffer.buf, in_buffer.len)
-    finally:
-        PyBuffer_Release(&in_buffer)
-
-
-cdef inline write_dict(CyTransportBase buf, object val, spec, int budget):
+cdef inline int write_dict(CyTransportBase buf, object val, spec,
+                           int budget) except -1:
     cdef int val_len
     cdef TType v_type, k_type
 
@@ -193,10 +263,11 @@ cdef inline write_dict(CyTransportBase buf, object val, spec, int budget):
     for k, v in val.items():
         c_write_val(buf, k_type, k, k_spec, budget)
         c_write_val(buf, v_type, v, v_spec, budget)
+    return 0
 
 
-cdef inline read_struct(CyTransportBase buf, obj, decode_response,
-                        strict_decode, int budget):
+cdef inline read_struct(CyTransportBase buf, obj, bint decode_response,
+                        bint strict_decode, int budget):
     cdef dict field_specs = obj.thrift_spec
     cdef int fid
     cdef TType field_type, ttype
@@ -211,13 +282,14 @@ cdef inline read_struct(CyTransportBase buf, obj, decode_response,
             break
 
         fid = read_i16(buf)
-        if fid not in field_specs:
+        found = field_specs.get(fid)
+        if found is None:
             c_skip(buf, field_type, budget)
             continue
 
-        field_spec = field_specs[fid]
+        field_spec = found
         ttype = field_spec[0]
-        if field_type != ttype and not (ttype in BIN_TYPES and field_type in BIN_TYPES):
+        if not same_type(field_type, ttype):
             c_skip(buf, field_type, budget)
             continue
 
@@ -233,7 +305,7 @@ cdef inline read_struct(CyTransportBase buf, obj, decode_response,
     return obj
 
 
-cdef inline write_struct(CyTransportBase buf, obj, int budget):
+cdef inline int write_struct(CyTransportBase buf, obj, int budget) except -1:
     cdef int fid
     cdef TType f_type
     cdef dict thrift_spec = obj.thrift_spec
@@ -265,42 +337,170 @@ cdef inline write_struct(CyTransportBase buf, obj, int budget):
                                    f_type, container_spec)
 
     write_i08(buf, T_STOP)
+    return 0
 
 
-cdef inline c_read_binary(CyTransportBase buf, int32_t size):
-    cdef char string_val[STACK_STRING_LEN]
-
-    if size > STACK_STRING_LEN:
-        data = <char*>malloc(size)
-        try:
-            buf.c_read(size, data)
-            py_data = data[:size]
-        finally:
-            free(data)
-    else:
-        buf.c_read(size, string_val)
-        py_data = string_val[:size]
-
-    return py_data
+cdef inline int check_size(int32_t size) except -1:
+    if size < 0:
+        raise ProtocolError('Negative length %d in a Thrift value' % size)
+    return 0
 
 
-cdef inline c_read_string(CyTransportBase buf, int32_t size,
-                          strict_decode=False):
-    py_data = c_read_binary(buf, size)
+cdef inline bytes c_read_binary(CyTransportBase buf, int32_t size):
+    cdef bytes data
+
+    check_size(size)
+    if size == 0:
+        # never write into the shared empty bytes object
+        return b''
+
+    # read straight into a fresh bytes object instead of copying through
+    # a temporary buffer
+    data = PyBytes_FromStringAndSize(NULL, size)
+    buf.c_read(size, PyBytes_AS_STRING(data))
+    return data
+
+
+cdef inline object decode_utf8(char *data, int32_t size, bint strict_decode,
+                               object raw):
     try:
-        return (<char *>py_data)[:size].decode("utf-8")
-    except:  # noqa
+        return PyUnicode_DecodeUTF8(data, size, NULL)
+    except UnicodeDecodeError:
         if strict_decode:
             raise
-        return py_data
+        if raw is None:
+            return PyBytes_FromStringAndSize(data, size)
+        return raw
 
 
-cdef c_read_val(CyTransportBase buf, TType ttype, spec=None,
-                decode_response=True, strict_decode=False,
-                int budget=DEFAULT_MAX_DEPTH):
-    cdef int size
-    cdef int64_t n
+cdef inline object c_read_string(CyTransportBase buf, int32_t size,
+                                 bint strict_decode):
+    cdef char string_val[STACK_STRING_LEN]
+    cdef bytes data
+
+    check_size(size)
+    if size <= STACK_STRING_LEN:
+        # decode from the stack, a bytes object is only made when the
+        # value is not valid UTF-8
+        buf.c_read(size, string_val)
+        return decode_utf8(string_val, size, strict_decode, None)
+
+    data = c_read_binary(buf, size)
+    return decode_utf8(PyBytes_AS_STRING(data), size, strict_decode, data)
+
+
+cdef inline int skip_bytes(CyTransportBase buf, int32_t size) except -1:
+    cdef char skipped[STACK_STRING_LEN]
+    cdef int32_t chunk
+
+    check_size(size)
+    while size > 0:
+        chunk = size if size < STACK_STRING_LEN else STACK_STRING_LEN
+        buf.c_read(chunk, skipped)
+        size -= chunk
+    return 0
+
+
+cdef list read_list(CyTransportBase buf, spec, bint decode_response,
+                    bint strict_decode, int budget):
+    cdef TType v_type, orig_type
+    cdef int32_t size, i
+    cdef list result
+
+    check_depth(budget, " while reading a Thrift container")
+    budget -= 1
+    if isinstance(spec, int):
+        v_type = spec
+        v_spec = None
+    else:
+        v_type = spec[0]
+        v_spec = spec[1]
+
+    orig_type = <TType>read_i08(buf)
+    size = read_i32(buf)
+
+    if not same_type(orig_type, v_type):
+        for i in range(size):
+            c_skip(buf, orig_type, budget)
+        return []
+
+    # The list grows as elements arrive rather than being sized up front
+    # from the untrusted length. Scalar and string elements are read in
+    # place instead of going through c_read_val for every element.
+    result = []
+    if v_type == T_I32:
+        for i in range(size):
+            result.append(read_i32(buf))
+    elif v_type == T_I64:
+        for i in range(size):
+            result.append(read_i64(buf))
+    elif v_type == T_I16:
+        for i in range(size):
+            result.append(read_i16(buf))
+    elif v_type == T_I08:
+        for i in range(size):
+            result.append(read_i08(buf))
+    elif v_type == T_BOOL:
+        for i in range(size):
+            result.append(<bint>read_i08(buf))
+    elif v_type == T_STRING and decode_response:
+        for i in range(size):
+            result.append(c_read_string(buf, read_i32(buf), strict_decode))
+    elif is_bin_type(v_type):
+        for i in range(size):
+            result.append(c_read_binary(buf, read_i32(buf)))
+    else:
+        for i in range(size):
+            result.append(c_read_val(buf, v_type, v_spec, decode_response,
+                                     strict_decode, budget))
+    return result
+
+
+cdef dict read_map(CyTransportBase buf, spec, bint decode_response,
+                   bint strict_decode, int budget):
     cdef TType v_type, k_type, orig_type, orig_key_type
+    cdef int32_t size, i
+    cdef dict result
+
+    check_depth(budget, " while reading a Thrift container")
+    budget -= 1
+    key = spec[0]
+    if isinstance(key, int):
+        k_type = key
+        k_spec = None
+    else:
+        k_type = key[0]
+        k_spec = key[1]
+
+    value = spec[1]
+    if isinstance(value, int):
+        v_type = value
+        v_spec = None
+    else:
+        v_type = value[0]
+        v_spec = value[1]
+
+    orig_key_type = <TType>read_i08(buf)
+    orig_type = <TType>read_i08(buf)
+    size = read_i32(buf)
+    if not same_type(orig_key_type, k_type) or not same_type(orig_type, v_type):
+        for i in range(size):
+            c_skip(buf, orig_key_type, budget)
+            c_skip(buf, orig_type, budget)
+        return {}
+
+    result = {}
+    for i in range(size):
+        k = c_read_val(buf, k_type, k_spec, decode_response, strict_decode,
+                       budget)
+        result[k] = c_read_val(buf, v_type, v_spec, decode_response,
+                               strict_decode, budget)
+    return result
+
+
+cdef c_read_val(CyTransportBase buf, TType ttype, spec, bint decode_response,
+                bint strict_decode, int budget):
+    cdef int64_t n
     cdef double double_value
 
     if ttype == T_BOOL:
@@ -324,84 +524,26 @@ cdef c_read_val(CyTransportBase buf, TType ttype, spec=None,
         return double_value
 
     elif ttype == T_BINARY:
-        size = read_i32(buf)
-        return c_read_binary(buf, size)
+        return c_read_binary(buf, read_i32(buf))
 
     elif ttype == T_STRING:
-        size = read_i32(buf)
         if decode_response:
-            return c_read_string(buf, size, strict_decode)
+            return c_read_string(buf, read_i32(buf), strict_decode)
         else:
-            return c_read_binary(buf, size)
+            return c_read_binary(buf, read_i32(buf))
 
     elif ttype == T_SET or ttype == T_LIST:
-        check_depth(budget, " while reading a Thrift container")
-        budget -= 1
-        if isinstance(spec, int):
-            v_type = spec
-            v_spec = None
-        else:
-            v_type = spec[0]
-            v_spec = spec[1]
-
-        orig_type = <TType>read_i08(buf)
-        size = read_i32(buf)
-
-        if orig_type != v_type and not (orig_type in BIN_TYPES and v_type in BIN_TYPES):
-            for _ in range(size):
-                c_skip(buf, orig_type, budget)
-            return []
-
-        return [c_read_val(buf, v_type, v_spec, decode_response, strict_decode,
-                           budget)
-                for _ in range(size)]
+        return read_list(buf, spec, decode_response, strict_decode, budget)
 
     elif ttype == T_MAP:
-        check_depth(budget, " while reading a Thrift container")
-        budget -= 1
-        key = spec[0]
-        if isinstance(key, int):
-            k_type = key
-            k_spec = None
-        else:
-            k_type = key[0]
-            k_spec = key[1]
-
-        value = spec[1]
-        if isinstance(value, int):
-            v_type = value
-            v_spec = None
-        else:
-            v_type = value[0]
-            v_spec = value[1]
-
-        orig_key_type = <TType>read_i08(buf)
-        orig_type = <TType>read_i08(buf)
-        size = read_i32(buf)
-        k_mismatch = orig_key_type != k_type and not (
-            orig_key_type in BIN_TYPES and k_type in BIN_TYPES)
-        v_mismatch = orig_type != v_type and not (
-            orig_type in BIN_TYPES and v_type in BIN_TYPES)
-        if k_mismatch or v_mismatch:
-            for _ in range(size):
-                c_skip(buf, orig_key_type, budget)
-                c_skip(buf, orig_type, budget)
-            return {}
-
-        return {
-            c_read_val(buf, k_type, k_spec, decode_response, strict_decode,
-                       budget):
-                c_read_val(buf, v_type, v_spec, decode_response, strict_decode,
-                           budget)
-            for _ in range(size)
-        }
+        return read_map(buf, spec, decode_response, strict_decode, budget)
 
     elif ttype == T_STRUCT:
         return read_struct(buf, spec(), decode_response, strict_decode, budget)
 
 
-cdef c_write_val(CyTransportBase buf, TType ttype, val, spec=None,
-                 int budget=DEFAULT_MAX_DEPTH):
+cdef int c_write_val(CyTransportBase buf, TType ttype, val, spec,
+                     int budget) except -1:
     if ttype == T_BOOL:
         write_i08(buf, 1 if val else 0)
 
@@ -426,12 +568,16 @@ cdef c_write_val(CyTransportBase buf, TType ttype, val, spec=None,
         write_buffer(buf, val)
 
     elif ttype == T_STRING:
-        if not isinstance(val, bytes):
+        if isinstance(val, str):
+            write_unicode(buf, val)
+        elif isinstance(val, bytes):
+            write_string(buf, val)
+        else:
             try:
                 val = val.encode("utf-8")
             except Exception:
                 pass
-        write_string(buf, val)
+            write_string(buf, val)
 
     elif ttype == T_SET or ttype == T_LIST:
         check_depth(budget, " while writing a Thrift container")
@@ -444,10 +590,12 @@ cdef c_write_val(CyTransportBase buf, TType ttype, val, spec=None,
     elif ttype == T_STRUCT:
         write_struct(buf, val, budget)
 
+    return 0
+
 
 cdef int c_skip(CyTransportBase buf, TType ttype, int budget) except -1:
     cdef TType v_type, k_type, f_type
-    cdef int size
+    cdef int32_t size, i
 
     if ttype == T_BOOL or ttype == T_I08:
         read_i08(buf)
@@ -458,14 +606,13 @@ cdef int c_skip(CyTransportBase buf, TType ttype, int budget) except -1:
     elif ttype == T_I64 or ttype == T_DOUBLE:
         read_i64(buf)
     elif ttype == T_STRING or ttype == T_BINARY:
-        size = read_i32(buf)
-        c_read_binary(buf, size)
+        skip_bytes(buf, read_i32(buf))
     elif ttype == T_SET or ttype == T_LIST:
         check_depth(budget, " while skipping a Thrift container")
         budget -= 1
         v_type = <TType>read_i08(buf)
         size = read_i32(buf)
-        for _ in range(size):
+        for i in range(size):
             c_skip(buf, v_type, budget)
     elif ttype == T_MAP:
         check_depth(budget, " while skipping a Thrift container")
@@ -473,7 +620,7 @@ cdef int c_skip(CyTransportBase buf, TType ttype, int budget) except -1:
         k_type = <TType>read_i08(buf)
         v_type = <TType>read_i08(buf)
         size = read_i32(buf)
-        for _ in range(size):
+        for i in range(size):
             c_skip(buf, k_type, budget)
             c_skip(buf, v_type, budget)
     elif ttype == T_STRUCT:
@@ -506,10 +653,10 @@ def write_val(CyTransportBase buf, TType ttype, val, spec=None):
 
 cdef class TCyBinaryProtocol(object):
     cdef public CyTransportBase trans
-    cdef public bool strict_read
-    cdef public bool strict_write
-    cdef public bool decode_response
-    cdef public bool strict_decode
+    cdef public bint strict_read
+    cdef public bint strict_write
+    cdef public bint decode_response
+    cdef public bint strict_decode
     cdef public int max_depth
 
     def __init__(self, trans, strict_read=True, strict_write=True,
@@ -535,13 +682,13 @@ cdef class TCyBinaryProtocol(object):
             if version != VERSION_1:
                 raise ProtocolError('invalid version %d' % version)
 
-            name = c_read_val(self.trans, T_STRING)
+            name = c_read_string(self.trans, read_i32(self.trans), False)
             ttype = <TType>(size & TYPE_MASK)
         else:
             if self.strict_read:
                 raise ProtocolError('No protocol version header')
 
-            name = c_read_string(self.trans, size)
+            name = c_read_string(self.trans, size, False)
             ttype = <TType>(read_i08(self.trans))
 
         seqid = read_i32(self.trans)
@@ -555,9 +702,9 @@ cdef class TCyBinaryProtocol(object):
         cdef int32_t version = VERSION_1 | ttype
         if self.strict_write:
             write_i32(self.trans, version)
-            c_write_val(self.trans, T_STRING, name)
+            c_write_val(self.trans, T_STRING, name, None, C_DEFAULT_MAX_DEPTH)
         else:
-            c_write_val(self.trans, T_STRING, name)
+            c_write_val(self.trans, T_STRING, name, None, C_DEFAULT_MAX_DEPTH)
             write_i08(self.trans, ttype)
 
         write_i32(self.trans, seqid)
