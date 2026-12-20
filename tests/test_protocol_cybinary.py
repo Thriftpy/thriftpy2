@@ -197,6 +197,89 @@ def test_strict_decode():
                        strict_decode=True)
 
 
+@pytest.mark.parametrize("raw", [
+    b"", b"ascii", "你好世界".encode("utf-8"),
+    b"a" * 5000, "é".encode("utf-8") * 3000,
+])
+def test_read_string_round_trip(raw):
+    b = TCyMemoryBuffer()
+    proto.write_val(b, TType.STRING, raw.decode("utf-8"))
+    assert b.getvalue() == len(raw).to_bytes(4, "big") + raw
+    assert raw.decode("utf-8") == proto.read_val(b, TType.STRING)
+
+
+@pytest.mark.parametrize("raw", [b"\xff\xfe", b"\xff" * 5000])
+def test_read_invalid_utf8_falls_back_to_bytes(raw):
+    data = len(raw).to_bytes(4, "big") + raw
+    assert raw == proto.read_val(TCyMemoryBuffer(data), TType.STRING)
+    with pytest.raises(UnicodeDecodeError):
+        proto.read_val(TCyMemoryBuffer(data), TType.STRING,
+                       strict_decode=True)
+
+
+def test_write_unencodable_string():
+    class TStr(TPayload):
+        thrift_spec = {1: (TType.STRING, "s", False)}
+        default_spec = [("s", None)]
+
+    p = proto.TCyBinaryProtocol(TCyMemoryBuffer())
+    with pytest.raises(TDecodeException):
+        p.write_struct(TStr(s="\ud800"))
+
+
+def test_write_str_subclass():
+    import enum
+
+    class Color(str, enum.Enum):
+        RED = "red"
+
+    class Text(str):
+        pass
+
+    for val in (Color.RED, Text("red")):
+        b = TCyMemoryBuffer()
+        proto.write_val(b, TType.STRING, val)
+        assert b.getvalue() == b"\x00\x00\x00\x03red"
+
+
+@pytest.mark.parametrize("ttype", [TType.STRING, TType.BINARY])
+def test_read_negative_length(ttype):
+    b = TCyMemoryBuffer(b"\xff\xff\xff\xfb")
+    with pytest.raises(proto.ProtocolError):
+        proto.read_val(b, ttype)
+    b = TCyMemoryBuffer(b"\xff\xff\xff\xfb")
+    with pytest.raises(proto.ProtocolError):
+        proto.skip(b, ttype)
+
+
+def test_scalar_list_round_trip():
+    class TLists(TPayload):
+        thrift_spec = {
+            1: (TType.LIST, "bools", TType.BOOL, False),
+            2: (TType.LIST, "bytes_", TType.BYTE, False),
+            3: (TType.LIST, "i16s", TType.I16, False),
+            4: (TType.LIST, "i32s", TType.I32, False),
+            5: (TType.LIST, "i64s", TType.I64, False),
+            6: (TType.LIST, "doubles", TType.DOUBLE, False),
+            7: (TType.LIST, "bins", TType.BINARY, False),
+        }
+        default_spec = [("bools", None), ("bytes_", None), ("i16s", None),
+                        ("i32s", None), ("i64s", None), ("doubles", None),
+                        ("bins", None)]
+
+    obj = TLists(bools=[True, False], bytes_=[-128, 127],
+                 i16s=[-2 ** 15, 2 ** 15 - 1], i32s=[-2 ** 31, 2 ** 31 - 1],
+                 i64s=[-2 ** 63, 2 ** 63 - 1], doubles=[0.5, -1e300],
+                 bins=[b"", b"\xff" * 10])
+    b = TCyMemoryBuffer()
+    p = proto.TCyBinaryProtocol(b)
+    p.write_struct(obj)
+    assert obj == p.read_struct(TLists())
+
+    with pytest.raises(TDecodeException):
+        p.write_struct(TLists(i16s=[2 ** 15]))
+
+
 def test_write_message_begin():
     trans = TCyMemoryBuffer()
     b = proto.TCyBinaryProtocol(trans)
