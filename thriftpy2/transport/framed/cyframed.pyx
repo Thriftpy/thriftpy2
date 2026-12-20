@@ -29,22 +29,20 @@ cdef class TCyFramedTransport(CyTransportBase):
         self.rframe_buf = TCyBuffer(buf_size)
         self.wframe_buf = TCyBuffer(buf_size)
 
-    cdef int read_trans(self, int sz, char *out) except -1:
+    cdef read_trans(self, int sz, char *out):
         cdef int i = self.rbuf.read_trans(self.trans, sz, out)
         if i == -1:
             raise TTransportException(TTransportException.END_OF_FILE,
                                       "End of file reading from transport")
         elif i == -2:
             raise MemoryError("grow buffer fail")
-        return 0
 
-    cdef int write_rframe_buffer(self, const char *data, int sz) except -1:
+    cdef write_rframe_buffer(self, const char *data, int sz):
         cdef int r = self.rframe_buf.write(sz, data)
         if r == -1:
             raise MemoryError("Write to buffer error")
-        return 0
 
-    cdef int c_read(self, int sz, char *out) except? -1:
+    cdef c_read(self, int sz, char *out):
         if sz <= 0:
             return 0
 
@@ -57,13 +55,12 @@ cdef class TCyFramedTransport(CyTransportBase):
 
         return sz
 
-    cdef int c_write(self, const char *data, int sz) except -1:
+    cdef c_write(self, const char *data, int sz):
         cdef int r = self.wframe_buf.write(sz, data)
         if r == -1:
             raise MemoryError("Write to buffer error")
-        return 0
 
-    cdef int read_frame(self) except -1:
+    cdef read_frame(self):
         cdef:
             char frame_len[4]
             char stack_frame[STACK_STRING_LEN]
@@ -86,9 +83,8 @@ cdef class TCyFramedTransport(CyTransportBase):
                 self.write_rframe_buffer(dy_frame, frame_size)
             finally:
                 free(dy_frame)
-        return 0
 
-    cdef int c_flush(self) except -1:
+    cdef c_flush(self):
         cdef:
             bytes data
             char *size_str
@@ -101,7 +97,6 @@ cdef class TCyFramedTransport(CyTransportBase):
             self.trans.write(size_str[:4] + data)
             self.trans.flush()
             self.wframe_buf.clean()
-        return 0
 
     def read(self, int sz):
         return self.get_string(sz)

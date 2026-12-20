@@ -23,7 +23,7 @@ cdef class TCyMemoryBuffer(CyTransportBase):
         if value:
             self.setvalue(value)
 
-    cdef int c_read(self, int sz, char* out) except? -1:
+    cdef c_read(self, int sz, char* out):
         if self.buf.data_size < sz:
             raise TTransportException(TTransportException.END_OF_FILE,
                                       "End of file reading from transport")
@@ -37,11 +37,10 @@ cdef class TCyMemoryBuffer(CyTransportBase):
 
         return sz
 
-    cdef int c_write(self, const char* data, int sz) except -1:
+    cdef c_write(self, const char* data, int sz):
         cdef int r = self.buf.write(sz, data)
         if r == -1:
             raise MemoryError("Write to memory error")
-        return 0
 
     def c_write_buffer(self, const unsigned char[::1] data):
         cdef Py_buffer in_buffer
@@ -79,7 +78,7 @@ cdef class TCyMemoryBuffer(CyTransportBase):
         if isinstance(data, unicode):
             data = (<unicode>data).encode('utf-8')
 
-        self.c_write_buffer(data)
+        return self.c_write_buffer(data)
 
     def is_open(self):
         return True

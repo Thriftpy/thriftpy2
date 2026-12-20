@@ -51,7 +51,7 @@ cdef class TCyBuffer(object):
 
         return sz
 
-    cdef int read_trans(self, trans, int sz, char *out) except -3:
+    cdef read_trans(self, trans, int sz, char *out):
         cdef int cap, new_data_len
 
         if sz <= 0:
@@ -111,14 +111,14 @@ cdef class TCyBuffer(object):
 
 
 cdef class CyTransportBase(object):
-    cdef int c_read(self, int sz, char* out) except? -1:
-        return 0
+    cdef c_read(self, int sz, char* out):
+        pass
 
-    cdef int c_write(self, const char* data, int sz) except -1:
-        return 0
+    cdef c_write(self, const char* data, int sz):
+        pass
 
-    cdef int c_flush(self) except -1:
-        return 0
+    cdef c_flush(self):
+        pass
 
     def clean(self):
         pass

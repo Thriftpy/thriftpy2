@@ -243,8 +243,8 @@ def test_write_str_subclass():
 
 
 def test_memory_buffer_negative_read():
-    # -1 is also the error value of c_read, it must not be taken as a
-    # raised exception
+    # a -1 sized read must keep failing as before and never be mistaken
+    # for an error return from c_read
     with pytest.raises(SystemError):
         TCyMemoryBuffer(b"abc").read(-1)
 
