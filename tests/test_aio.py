@@ -440,30 +440,46 @@ async def test_client_connect_timeout():
         await c.hello('test')
 
 
+async def _slow_io(*args):
+    await asyncio.sleep(0.1)
+    return b"x"
+
+
+def _slow_socket(socket_timeout, connect_timeout):
+    """Create a connected-like TAsyncSocket whose read and drain take 100ms."""
+    sock = TAsyncSocket(socket_timeout=socket_timeout,
+                        connect_timeout=connect_timeout)
+    sock.reader = AsyncMock(spec=asyncio.StreamReader)
+    sock.reader.read.side_effect = _slow_io
+    sock.writer = AsyncMock(spec=asyncio.StreamWriter)
+    sock.writer.drain.side_effect = _slow_io
+    return sock
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["read", "flush"])
-@pytest.mark.parametrize("socket_timeout,connect_timeout", [(None, 10), (10, 1000)])
-async def test_client_socket_io_timeout(operation, socket_timeout, connect_timeout):
-    sock = TAsyncSocket(socket_timeout=socket_timeout, connect_timeout=connect_timeout)
+async def test_client_read_uses_socket_timeout():
+    sock = _slow_socket(socket_timeout=10, connect_timeout=1000)
+    with pytest.raises(asyncio.TimeoutError):
+        await sock.read(1)
 
-    async def delayed_io(*args):
-        await asyncio.sleep(0.1)
-        return b"x"
 
-    if operation == "read":
-        sock.reader = AsyncMock(spec=asyncio.StreamReader)
-        sock.reader.read.side_effect = delayed_io
-        io = sock.read(1)
-    else:
-        sock.writer = AsyncMock(spec=asyncio.StreamWriter)
-        sock.writer.drain.side_effect = delayed_io
-        io = sock.flush()
+@pytest.mark.asyncio
+async def test_client_flush_uses_socket_timeout():
+    sock = _slow_socket(socket_timeout=10, connect_timeout=1000)
+    with pytest.raises(asyncio.TimeoutError):
+        await sock.flush()
 
-    if socket_timeout is None:
-        await io
-    else:
-        with pytest.raises(asyncio.TimeoutError):
-            await io
+
+@pytest.mark.asyncio
+async def test_client_read_without_socket_timeout():
+    sock = _slow_socket(socket_timeout=None, connect_timeout=10)
+    assert await sock.read(1) == b"x"
+
+
+@pytest.mark.asyncio
+async def test_client_flush_without_socket_timeout():
+    sock = _slow_socket(socket_timeout=None, connect_timeout=10)
+    await sock.flush()
 
 
 class TestDeprecatedTimeoutKwarg:
