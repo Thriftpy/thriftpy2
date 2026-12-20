@@ -8,6 +8,21 @@ from cpython cimport PyObject_GetBuffer, PyBuffer_Release, PyBUF_ANY_CONTIGUOUS,
 from thriftpy2.protocol.exc import TProtocolException
 from thriftpy2.transport.cybase cimport CyTransportBase, STACK_STRING_LEN
 
+# How deep structs and containers may nest, the outermost struct included,
+# before reading, writing or skipping raises RecursionError instead of
+# overflowing the native stack. Same default as Apache Thrift.
+cdef enum:
+    C_DEFAULT_MAX_DEPTH = 64
+
+DEFAULT_MAX_DEPTH = C_DEFAULT_MAX_DEPTH
+
+
+cdef inline int check_depth(int budget, const char *where) except -1:
+    if budget <= 0:
+        raise RecursionError(
+            "maximum nesting depth exceeded" + (<bytes>where).decode())
+    return 0
+
 
 cdef enum:
     T_STOP = 0
@@ -111,7 +126,7 @@ cdef inline int to_ttype(int ctype) except -1:
     elif ctype == C_STRUCT:
         return T_STRUCT
     raise TProtocolException(TProtocolException.INVALID_DATA,
-                             f"Unknown compact type: {ctype}")
+                             f"Invalid compact type {ctype}")
 
 
 cdef int raise_int_limit(int bits) except -1:
@@ -229,13 +244,15 @@ cdef inline int write_collection_begin(CyTransportBase buf, int e_type,
     return 0
 
 
-cdef write_struct(CyTransportBase buf, obj):
+cdef write_struct(CyTransportBase buf, obj, int budget):
     cdef dict thrift_spec = obj.thrift_spec
     cdef tuple field_spec
     cdef int fid
     cdef int last_fid = 0
     cdef int f_type
 
+    check_depth(budget, " while writing a Thrift struct")
+    budget -= 1
     for fid_obj, field_spec in thrift_spec.items():
         if fid_obj is None:
             continue
@@ -256,13 +273,13 @@ cdef write_struct(CyTransportBase buf, obj):
             write_field_header(buf, C_TRUE if val else C_FALSE, fid, last_fid)
         else:
             write_field_header(buf, to_ctype(f_type), fid, last_fid)
-            c_write_val(buf, f_type, val, container_spec)
+            c_write_val(buf, f_type, val, container_spec, budget)
         last_fid = fid
 
     write_ubyte(buf, C_STOP)
 
 
-cdef c_write_val(CyTransportBase buf, int ttype, val, spec=None):
+cdef c_write_val(CyTransportBase buf, int ttype, val, spec, int budget):
     cdef int e_type, k_type, v_type
     cdef Py_ssize_t size
 
@@ -295,6 +312,8 @@ cdef c_write_val(CyTransportBase buf, int ttype, val, spec=None):
         write_bytes(buf, val)
 
     elif ttype == T_LIST or ttype == T_SET:
+        check_depth(budget, " while writing a Thrift container")
+        budget -= 1
         if isinstance(spec, tuple):
             e_type = spec[0]
             e_spec = spec[1]
@@ -304,9 +323,11 @@ cdef c_write_val(CyTransportBase buf, int ttype, val, spec=None):
 
         write_collection_begin(buf, e_type, len(val))
         for e_val in val:
-            c_write_val(buf, e_type, e_val, e_spec)
+            c_write_val(buf, e_type, e_val, e_spec, budget)
 
     elif ttype == T_MAP:
+        check_depth(budget, " while writing a Thrift container")
+        budget -= 1
         key = spec[0]
         if isinstance(key, int):
             k_type = key
@@ -330,11 +351,11 @@ cdef c_write_val(CyTransportBase buf, int ttype, val, spec=None):
             write_varint(buf, <uint64_t>size)
             write_ubyte(buf, (to_ctype(k_type) << 4) | to_ctype(v_type))
             for k, v in val.items():
-                c_write_val(buf, k_type, k, k_spec)
-                c_write_val(buf, v_type, v, v_spec)
+                c_write_val(buf, k_type, k, k_spec, budget)
+                c_write_val(buf, v_type, v, v_spec, budget)
 
     elif ttype == T_STRUCT:
-        write_struct(buf, val)
+        write_struct(buf, val, budget)
 
 
 # ---- read helpers ----
@@ -480,26 +501,16 @@ cdef int read_field_header(CyTransportBase buf, int *ctype, int *fid,
     return 0
 
 
-cdef int skip_struct(CyTransportBase buf) except -1:
-    cdef int ctype = 0, fid = 0, last_fid = 0
-
-    while True:
-        read_field_header(buf, &ctype, &fid, last_fid)
-        if ctype == C_STOP:
-            return 0
-        last_fid = fid
-        skip_field(buf, ctype)
-
-
-cdef inline int skip_field(CyTransportBase buf, int ctype) except -1:
+cdef inline int skip_field(CyTransportBase buf, int ctype, int budget) except -1:
     # a boolean field carries its value in the field header
     if ctype != C_TRUE and ctype != C_FALSE:
-        skip(buf, to_ttype(ctype))
+        c_skip(buf, to_ttype(ctype), budget)
     return 0
 
 
-cpdef skip(CyTransportBase buf, int ttype):
+cdef int c_skip(CyTransportBase buf, int ttype, int budget) except -1:
     cdef int k_type, v_type
+    cdef int ctype = 0, fid = 0, last_fid = 0
     cdef int32_t size, i
 
     if ttype == T_BOOL or ttype == T_BYTE:
@@ -511,24 +522,46 @@ cpdef skip(CyTransportBase buf, int ttype):
     elif ttype == T_STRING or ttype == T_BINARY:
         skip_bytes(buf, read_size(buf))
     elif ttype == T_STRUCT:
-        skip_struct(buf)
+        check_depth(budget, " while skipping a Thrift struct")
+        budget -= 1
+        while True:
+            read_field_header(buf, &ctype, &fid, last_fid)
+            if ctype == C_STOP:
+                break
+            last_fid = fid
+            skip_field(buf, ctype, budget)
     elif ttype == T_LIST or ttype == T_SET:
+        check_depth(budget, " while skipping a Thrift container")
+        budget -= 1
         read_collection_begin(buf, &v_type, &size)
         for i in range(size):
-            skip(buf, v_type)
+            c_skip(buf, v_type, budget)
     elif ttype == T_MAP:
+        check_depth(budget, " while skipping a Thrift container")
+        budget -= 1
         read_map_begin(buf, &k_type, &v_type, &size)
         for i in range(size):
-            skip(buf, k_type)
-            skip(buf, v_type)
+            c_skip(buf, k_type, budget)
+            c_skip(buf, v_type, budget)
+    elif ttype == T_STOP:
+        raise TProtocolException(TProtocolException.INVALID_DATA,
+                                 "Cannot skip STOP as a Thrift value")
+    else:
+        raise TProtocolException(
+            TProtocolException.INVALID_DATA,
+            f"Invalid type {ttype} while skipping a Thrift value")
+    return 0
 
 
-cdef read_struct(CyTransportBase buf, obj, bint decode_response, bint strict_decode):
+cdef read_struct(CyTransportBase buf, obj, bint decode_response,
+                 bint strict_decode, int budget):
     cdef dict field_specs = obj.thrift_spec
     cdef tuple field_spec
     cdef int ctype = 0, fid = 0, last_fid = 0
     cdef int wire_type, f_type
 
+    check_depth(budget, " while reading a Thrift struct")
+    budget -= 1
     while True:
         read_field_header(buf, &ctype, &fid, last_fid)
         if ctype == C_STOP:
@@ -537,27 +570,28 @@ cdef read_struct(CyTransportBase buf, obj, bint decode_response, bint strict_dec
 
         field_spec = field_specs.get(fid)
         if field_spec is None:
-            skip_field(buf, ctype)
+            skip_field(buf, ctype, budget)
             continue
 
         wire_type = to_ttype(ctype)
         f_type = field_spec[0]
         if not type_compatible(wire_type, f_type):
-            skip_field(buf, ctype)
+            skip_field(buf, ctype, budget)
             continue
 
         if f_type == T_BOOL:
             val = ctype == C_TRUE
         else:
             spec = field_spec[2] if len(field_spec) > 3 else None
-            val = c_read_val(buf, f_type, spec, decode_response, strict_decode)
+            val = c_read_val(buf, f_type, spec, decode_response, strict_decode,
+                             budget)
         setattr(obj, field_spec[1], val)
 
     return obj
 
 
-cdef c_read_val(CyTransportBase buf, int ttype, spec=None,
-                bint decode_response=True, bint strict_decode=False):
+cdef c_read_val(CyTransportBase buf, int ttype, spec, bint decode_response,
+                bint strict_decode, int budget):
     cdef int e_type, k_type, v_type, wire_k_type, wire_v_type
     cdef int32_t size, i
 
@@ -580,6 +614,8 @@ cdef c_read_val(CyTransportBase buf, int ttype, spec=None,
         return read_string(buf, decode_response, strict_decode)
 
     elif ttype == T_LIST or ttype == T_SET:
+        check_depth(budget, " while reading a Thrift container")
+        budget -= 1
         if isinstance(spec, tuple):
             v_type = spec[0]
             v_spec = spec[1]
@@ -592,13 +628,16 @@ cdef c_read_val(CyTransportBase buf, int ttype, spec=None,
             return []
         if not type_compatible(e_type, v_type):
             for i in range(size):
-                skip(buf, e_type)
+                c_skip(buf, e_type, budget)
             return []
 
-        return [c_read_val(buf, v_type, v_spec, decode_response, strict_decode)
+        return [c_read_val(buf, v_type, v_spec, decode_response, strict_decode,
+                           budget)
                 for i in range(size)]
 
     elif ttype == T_MAP:
+        check_depth(budget, " while reading a Thrift container")
+        budget -= 1
         key = spec[0]
         if isinstance(key, int):
             k_type = key
@@ -621,28 +660,34 @@ cdef c_read_val(CyTransportBase buf, int ttype, spec=None,
         if not (type_compatible(wire_k_type, k_type)
                 and type_compatible(wire_v_type, v_type)):
             for i in range(size):
-                skip(buf, wire_k_type)
-                skip(buf, wire_v_type)
+                c_skip(buf, wire_k_type, budget)
+                c_skip(buf, wire_v_type, budget)
             return {}
 
         result = {}
         for i in range(size):
-            k_val = c_read_val(buf, k_type, k_spec, decode_response, strict_decode)
+            k_val = c_read_val(buf, k_type, k_spec, decode_response,
+                               strict_decode, budget)
             result[k_val] = c_read_val(buf, v_type, v_spec, decode_response,
-                                       strict_decode)
+                                       strict_decode, budget)
         return result
 
     elif ttype == T_STRUCT:
-        return read_struct(buf, spec(), decode_response, strict_decode)
+        return read_struct(buf, spec(), decode_response, strict_decode, budget)
+
+
+def skip(CyTransportBase buf, int ttype):
+    c_skip(buf, ttype, DEFAULT_MAX_DEPTH)
 
 
 def read_val(CyTransportBase buf, int ttype, spec=None, decode_response=True,
              strict_decode=False):
-    return c_read_val(buf, ttype, spec, decode_response, strict_decode)
+    return c_read_val(buf, ttype, spec, decode_response, strict_decode,
+                      DEFAULT_MAX_DEPTH)
 
 
 def write_val(CyTransportBase buf, int ttype, val, spec=None):
-    c_write_val(buf, ttype, val, spec)
+    c_write_val(buf, ttype, val, spec, DEFAULT_MAX_DEPTH)
 
 
 cdef class TCyCompactProtocol(object):
@@ -654,17 +699,20 @@ cdef class TCyCompactProtocol(object):
     cdef public CyTransportBase trans
     cdef public bint decode_response
     cdef public bint strict_decode
+    cdef public int max_depth
 
     PROTOCOL_ID = COMPACT_PROTOCOL_ID
     VERSION = COMPACT_VERSION
 
-    def __init__(self, trans, decode_response=True, strict_decode=False):
+    def __init__(self, trans, decode_response=True, strict_decode=False,
+                 max_depth=DEFAULT_MAX_DEPTH):
         self.trans = trans
         self.decode_response = decode_response
         self.strict_decode = strict_decode
+        self.max_depth = max_depth
 
     def skip(self, ttype):
-        skip(self.trans, ttype)
+        c_skip(self.trans, ttype, self.max_depth)
 
     def read_message_begin(self):
         cdef int proto_id, ver_type, version, ttype
@@ -695,7 +743,7 @@ cdef class TCyCompactProtocol(object):
         write_ubyte(self.trans, COMPACT_PROTOCOL_ID)
         write_ubyte(self.trans, COMPACT_VERSION | (ttype << TYPE_SHIFT_AMOUNT))
         write_varint(self.trans, <uint32_t>seqid)
-        c_write_val(self.trans, T_STRING, name)
+        c_write_val(self.trans, T_STRING, name, None, DEFAULT_MAX_DEPTH)
 
     def write_message_end(self):
         pass
@@ -703,24 +751,26 @@ cdef class TCyCompactProtocol(object):
     def read_struct(self, obj):
         try:
             return read_struct(self.trans, obj, self.decode_response,
-                               self.strict_decode)
+                               self.strict_decode, self.max_depth)
         except Exception:
             self.trans.clean()
             raise
 
     def write_struct(self, obj):
         try:
-            write_struct(self.trans, obj)
+            write_struct(self.trans, obj, self.max_depth)
         except Exception:
             self.trans.clean()
             raise
 
 
 class TCyCompactProtocolFactory(object):
-    def __init__(self, decode_response=True, strict_decode=False):
+    def __init__(self, decode_response=True, strict_decode=False,
+                 max_depth=DEFAULT_MAX_DEPTH):
         self.decode_response = decode_response
         self.strict_decode = strict_decode
+        self.max_depth = max_depth
 
     def get_protocol(self, trans):
         return TCyCompactProtocol(trans, self.decode_response,
-                                  self.strict_decode)
+                                  self.strict_decode, self.max_depth)
