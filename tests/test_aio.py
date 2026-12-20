@@ -6,13 +6,14 @@ import sys
 import threading
 import time
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 import thriftpy2
 from thriftpy2.contrib.aio.protocol import (TAsyncBinaryProtocolFactory,
                                             TAsyncCompactProtocolFactory)
+from thriftpy2.contrib.aio.socket import TAsyncSocket
 from thriftpy2.contrib.aio.transport import (TAsyncBufferedTransportFactory,
                                              TAsyncFramedTransportFactory)
 from thriftpy2.rpc import make_aio_client, make_aio_server
@@ -437,6 +438,48 @@ async def test_client_connect_timeout():
             connect_timeout=1000
         )
         await c.hello('test')
+
+
+async def _slow_io(*args):
+    await asyncio.sleep(0.1)
+    return b"x"
+
+
+def _slow_socket(socket_timeout, connect_timeout):
+    """Create a connected-like TAsyncSocket whose read and drain take 100ms."""
+    sock = TAsyncSocket(socket_timeout=socket_timeout,
+                        connect_timeout=connect_timeout)
+    sock.reader = AsyncMock(spec=asyncio.StreamReader)
+    sock.reader.read.side_effect = _slow_io
+    sock.writer = AsyncMock(spec=asyncio.StreamWriter)
+    sock.writer.drain.side_effect = _slow_io
+    return sock
+
+
+@pytest.mark.asyncio
+async def test_client_read_uses_socket_timeout():
+    sock = _slow_socket(socket_timeout=10, connect_timeout=1000)
+    with pytest.raises(asyncio.TimeoutError):
+        await sock.read(1)
+
+
+@pytest.mark.asyncio
+async def test_client_flush_uses_socket_timeout():
+    sock = _slow_socket(socket_timeout=10, connect_timeout=1000)
+    with pytest.raises(asyncio.TimeoutError):
+        await sock.flush()
+
+
+@pytest.mark.asyncio
+async def test_client_read_without_socket_timeout():
+    sock = _slow_socket(socket_timeout=None, connect_timeout=10)
+    assert await sock.read(1) == b"x"
+
+
+@pytest.mark.asyncio
+async def test_client_flush_without_socket_timeout():
+    sock = _slow_socket(socket_timeout=None, connect_timeout=10)
+    await sock.flush()
 
 
 class TestDeprecatedTimeoutKwarg:
