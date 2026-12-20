@@ -1,5 +1,4 @@
 import array
-import sys
 from struct import pack, unpack
 from typing import Any
 
@@ -110,8 +109,12 @@ TTYPES = dict((v, k) for k, v in CTYPES.items())
 TTYPES[CompactType.FALSE] = TType.BOOL
 
 
-class TCompactProtocol(TProtocolBase):
-    """Compact implementation of the Thrift protocol driver."""
+class _TCompactProtocolBase:
+    """State and write path shared by the sync and async compact protocols.
+
+    Writes only buffer bytes on the transport, so both implementations can
+    share them. Reads differ because async transports return coroutines.
+    """
     PROTOCOL_ID = 0x82
     VERSION = 1
     VERSION_MASK = 0x1f
@@ -119,8 +122,9 @@ class TCompactProtocol(TProtocolBase):
     TYPE_BITS = 0x07
     TYPE_SHIFT_AMOUNT = 5
 
-    def __init__(self, trans, decode_response=True, strict_decode=False):
-        TProtocolBase.__init__(self, trans)
+    trans: Any
+
+    def _init_state(self, decode_response, strict_decode):
         self._last_fid = 0
         self._bool_fid = None
         self._bool_value = None
@@ -129,7 +133,211 @@ class TCompactProtocol(TProtocolBase):
         self.strict_decode = strict_decode
 
     def _get_ttype(self, byte):
-        return TTYPES[byte & 0x0f]
+        ctype = byte & 0x0f
+        try:
+            return TTYPES[ctype]
+        except KeyError:
+            raise TProtocolException(
+                TProtocolException.INVALID_DATA,
+                f"Invalid compact type {ctype}") from None
+
+    def _read_field_end(self):
+        pass
+
+    def _read_struct_begin(self):
+        self._structs.append(self._last_fid)
+        self._last_fid = 0
+
+    def _read_struct_end(self):
+        self._last_fid = self._structs.pop()
+
+    def _read_collection_end(self):
+        pass
+
+    def _write_size(self, i32):
+        write_varint(self.trans, i32)
+
+    def _write_field_header(self, type, fid):
+        delta = fid - self._last_fid
+        if 0 < delta <= 15:
+            self._write_ubyte(delta << 4 | type)
+        else:
+            self._write_byte(type)
+            self._write_i16(fid)
+        self._last_fid = fid
+
+    def write_message_begin(self, name, ttype, seqid):
+        self._write_ubyte(self.PROTOCOL_ID)
+        self._write_ubyte(self.VERSION | (ttype << self.TYPE_SHIFT_AMOUNT))
+        write_varint(self.trans, seqid)
+        self._write_string(name)
+
+    def write_message_end(self):
+        pass
+
+    def _write_field_stop(self):
+        self._write_byte(0)
+
+    def _write_field_begin(self, name, type, fid):
+        if type == TType.BOOL:
+            self._bool_fid = fid
+        else:
+            self._write_field_header(CTYPES[type], fid)
+
+    def _write_field_end(self):
+        pass
+
+    def _write_struct_begin(self):
+        self._structs.append(self._last_fid)
+        self._last_fid = 0
+
+    def _write_struct_end(self):
+        self._last_fid = self._structs.pop()
+
+    def _write_collection_begin(self, etype, size):
+        if size <= 14:
+            self._write_ubyte(size << 4 | CTYPES[etype])
+        else:
+            self._write_ubyte(0xf0 | CTYPES[etype])
+            self._write_size(size)
+
+    def _write_map_begin(self, ktype, vtype, size):
+        if size == 0:
+            self._write_byte(0)
+        else:
+            self._write_size(size)
+            self._write_ubyte(CTYPES[ktype] << 4 | CTYPES[vtype])
+
+    def _write_collection_end(self):
+        pass
+
+    def _write_ubyte(self, byte):
+        self.trans.write(pack('!B', byte))
+
+    def _write_byte(self, byte):
+        self.trans.write(pack('!b', byte))
+
+    def _write_bool(self, bool):
+        ctype = CompactType.TRUE if bool else CompactType.FALSE
+        if self._bool_fid is not None:
+            self._write_field_header(ctype, self._bool_fid)
+            self._bool_fid = None
+        else:
+            self._write_byte(ctype)
+
+    def _write_i16(self, i16):
+        write_varint(self.trans, make_zig_zag(i16, 16))
+
+    def _write_i32(self, i32):
+        write_varint(self.trans, make_zig_zag(i32, 32))
+
+    def _write_i64(self, i64):
+        write_varint(self.trans, make_zig_zag(i64, 64))
+
+    def _write_double(self, dub):
+        self.trans.write(pack('<d', dub))
+
+    def _write_binary(self, b):
+        if isinstance(b, str):
+            b = b.encode('utf-8')
+        self._write_size(len(b))
+        self.trans.write(b)
+
+    def _write_string(self, s):
+        if not isinstance(s, bytes):
+            s = s.encode('utf-8')
+        self._write_size(len(s))
+        self.trans.write(s)
+
+    def write_struct(self, obj):
+        self._write_struct_begin()
+
+        for field in obj.thrift_spec:
+            if field is None:
+                continue
+            fspec = obj.thrift_spec[field]
+            if len(fspec) == 3:
+                ftype, fname, freq = fspec
+                f_container_spec = None
+            else:
+                ftype, fname, f_container_spec, f_req = fspec
+            val = getattr(obj, fname, None)
+            if val is None:
+                continue
+
+            self._write_field_begin(fname, ftype, field)
+            self._write_val(ftype, val, f_container_spec)
+            self._write_field_end()
+        self._write_field_stop()
+        self._write_struct_end()
+
+    def _write_val(self, ttype, val, spec: Any = None):
+
+        if ttype == TType.BOOL:
+            self._write_bool(val)
+
+        elif ttype == TType.BYTE:
+            self._write_byte(val)
+
+        elif ttype == TType.I16:
+            self._write_i16(val)
+
+        elif ttype == TType.I32:
+            self._write_i32(val)
+
+        elif ttype == TType.I64:
+            self._write_i64(val)
+
+        elif ttype == TType.DOUBLE:
+            self._write_double(val)
+
+        elif ttype == TType.BINARY:
+            self._write_binary(val)
+
+        elif ttype == TType.STRING:
+            self._write_string(val)
+
+        elif ttype == TType.LIST or ttype == TType.SET:
+            if isinstance(spec, tuple):
+                e_type, t_spec = spec[0], spec[1]
+            else:
+                e_type, t_spec = spec, None
+
+            val_len = len(val)
+            self._write_collection_begin(e_type, val_len)
+            for e_val in val:
+                self._write_val(e_type, e_val, t_spec)
+            self._write_collection_end()
+
+        elif ttype == TType.MAP:
+            if isinstance(spec[0], int):
+                k_type = spec[0]
+                k_spec = None
+            else:
+                k_type, k_spec = spec[0]
+
+            if isinstance(spec[1], int):
+                v_type = spec[1]
+                v_spec = None
+            else:
+                v_type, v_spec = spec[1]
+
+            self._write_map_begin(k_type, v_type, len(val))
+            for k in iter(val):
+                self._write_val(k_type, k, k_spec)
+                self._write_val(v_type, val[k], v_spec)
+            self._write_collection_end()
+
+        elif ttype == TType.STRUCT:
+            self.write_struct(val)
+
+
+class TCompactProtocol(_TCompactProtocolBase, TProtocolBase):
+    """Compact implementation of the Thrift protocol driver."""
+
+    def __init__(self, trans, decode_response=True, strict_decode=False):
+        TProtocolBase.__init__(self, trans)
+        self._init_state(decode_response, strict_decode)
 
     def _read_size(self):
         result = read_varint(self.trans)
@@ -178,16 +386,6 @@ class TCompactProtocol(TProtocolBase):
 
         return None, self._get_ttype(type), fid
 
-    def _read_field_end(self):
-        pass
-
-    def _read_struct_begin(self):
-        self._structs.append(self._last_fid)
-        self._last_fid = 0
-
-    def _read_struct_end(self):
-        self._last_fid = self._structs.pop()
-
     def _read_map_begin(self):
         size = self._read_size()
         types = 0
@@ -204,9 +402,6 @@ class TCompactProtocol(TProtocolBase):
         if size == 15:
             size = self._read_size()
         return type, size
-
-    def _read_collection_end(self):
-        pass
 
     def _read_byte(self):
         result, = unpack('!b', self.trans.read(1))
@@ -303,6 +498,12 @@ class TCompactProtocol(TProtocolBase):
                 v_type, v_spec = spec, None
             result = []
             r_type, sz = self._read_collection_begin()
+            if r_type != v_type and not (
+                    r_type in BIN_TYPES and v_type in BIN_TYPES):
+                for _ in range(sz):
+                    self.skip(r_type)
+                self._read_collection_end()
+                return []
 
             for i in range(sz):
                 result.append(self._read_val(v_type, v_spec))
@@ -325,11 +526,11 @@ class TCompactProtocol(TProtocolBase):
 
             result = {}
             sk_type, sv_type, sz = self._read_map_begin()
-            if sk_type in BIN_TYPES:
-                sk_type = k_type
-            if sv_type in BIN_TYPES:
-                sv_type = v_type
-            if sk_type != k_type or sv_type != v_type:
+            k_mismatch = sk_type != k_type and not (
+                sk_type in BIN_TYPES and k_type in BIN_TYPES)
+            v_mismatch = sv_type != v_type and not (
+                sv_type in BIN_TYPES and v_type in BIN_TYPES)
+            if k_mismatch or v_mismatch:
                 for _ in range(sz):
                     self.skip(sk_type)
                     self.skip(sv_type)
@@ -348,186 +549,11 @@ class TCompactProtocol(TProtocolBase):
             self.read_struct(obj)
             return obj
 
-    def _write_size(self, i32):
-        write_varint(self.trans, i32)
-
-    def _write_field_header(self, type, fid):
-        delta = fid - self._last_fid
-        if 0 < delta <= 15:
-            self._write_ubyte(delta << 4 | type)
-        else:
-            self._write_byte(type)
-            self._write_i16(fid)
-        self._last_fid = fid
-
-    def write_message_begin(self, name, ttype, seqid):
-        self._write_ubyte(self.PROTOCOL_ID)
-        self._write_ubyte(self.VERSION | (ttype << self.TYPE_SHIFT_AMOUNT))
-        write_varint(self.trans, seqid)
-        self._write_string(name)
-
-    def write_message_end(self):
-        pass
-
-    def _write_field_stop(self):
-        self._write_byte(0)
-
-    def _write_field_begin(self, name, type, fid):
-        if type == TType.BOOL:
-            self._bool_fid = fid
-        else:
-            self._write_field_header(CTYPES[type], fid)
-
-    def _write_field_end(self):
-        pass
-
-    def _write_struct_begin(self):
-        self._structs.append(self._last_fid)
-        self._last_fid = 0
-
-    def _write_struct_end(self):
-        self._last_fid = self._structs.pop()
-
-    def _write_collection_begin(self, etype, size):
-        if size <= 14:
-            self._write_ubyte(size << 4 | CTYPES[etype])
-        else:
-            self._write_ubyte(0xf0 | CTYPES[etype])
-            self._write_size(size)
-
-    def _write_map_begin(self, ktype, vtype, size):
-        if size == 0:
-            self._write_byte(0)
-        else:
-            self._write_size(size)
-            self._write_ubyte(CTYPES[ktype] << 4 | CTYPES[vtype])
-
-    def _write_collection_end(self):
-        pass
-
-    def _write_ubyte(self, byte):
-        self.trans.write(pack('!B', byte))
-
-    def _write_byte(self, byte):
-        self.trans.write(pack('!b', byte))
-
-    def _write_bool(self, bool):
-        ctype = CompactType.TRUE if bool else CompactType.FALSE
-        if self._bool_fid is not None:
-            self._write_field_header(ctype, self._bool_fid)
-            self._bool_fid = None
-        else:
-            self._write_byte(ctype)
-
-    def _write_i16(self, i16):
-        write_varint(self.trans, make_zig_zag(i16, 16))
-
-    def _write_i32(self, i32):
-        write_varint(self.trans, make_zig_zag(i32, 32))
-
-    def _write_i64(self, i64):
-        write_varint(self.trans, make_zig_zag(i64, 64))
-
-    def _write_double(self, dub):
-        self.trans.write(pack('<d', dub))
-
-    def _write_binary(self, b):
-        self._write_size(len(b))
-        if isinstance(b, str):
-            b = b.encode()
-        self.trans.write(b)
-
-    def _write_string(self, s):
-        if not isinstance(s, bytes):
-            s = s.encode('utf-8')
-        self._write_size(len(s))
-        self.trans.write(s)
-
-    def write_struct(self, obj):
-        self._write_struct_begin()
-
-        for field in obj.thrift_spec:
-            if field is None:
-                continue
-            fspec = obj.thrift_spec[field]
-            if len(fspec) == 3:
-                ftype, fname, freq = fspec
-                f_container_spec = None
-            else:
-                ftype, fname, f_container_spec, f_req = fspec
-            val = getattr(obj, fname, None)
-            if val is None:
-                continue
-
-            self._write_field_begin(fname, ftype, field)
-            self._write_val(ftype, val, f_container_spec)
-            self._write_field_end()
-        self._write_field_stop()
-        self._write_struct_end()
-
-    def _write_val(self, ttype, val, spec: Any = None):
-
-        if ttype == TType.BOOL:
-            self._write_bool(val)
-
-        elif ttype == TType.BYTE:
-            self._write_byte(val)
-
-        elif ttype == TType.I16:
-            self._write_i16(val)
-
-        elif ttype == TType.I32:
-            self._write_i32(val)
-
-        elif ttype == TType.I64:
-            self._write_i64(val)
-
-        elif ttype == TType.DOUBLE:
-            self._write_double(val)
-
-        elif ttype == TType.BINARY:
-            self._write_binary(val)
-
-        elif ttype == TType.STRING:
-            self._write_string(val)
-
-        elif ttype == TType.LIST or ttype == TType.SET:
-            if isinstance(spec, tuple):
-                e_type, t_spec = spec[0], spec[1]
-            else:
-                e_type, t_spec = spec, None
-
-            val_len = len(val)
-            self._write_collection_begin(e_type, val_len)
-            for e_val in val:
-                self._write_val(e_type, e_val, t_spec)
-            self._write_collection_end()
-
-        elif ttype == TType.MAP:
-            if isinstance(spec[0], int):
-                k_type = spec[0]
-                k_spec = None
-            else:
-                k_type, k_spec = spec[0]
-
-            if isinstance(spec[1], int):
-                v_type = spec[1]
-                v_spec = None
-            else:
-                v_type, v_spec = spec[1]
-
-            self._write_map_begin(k_type, v_type, len(val))
-            for k in iter(val):
-                self._write_val(k_type, k, k_spec)
-                self._write_val(v_type, val[k], v_spec)
-            self._write_collection_end()
-
-        elif ttype == TType.STRUCT:
-            self.write_struct(val)
-
     def skip(self, ttype):
         if ttype == TType.STOP:
-            return
+            raise TProtocolException(
+                TProtocolException.INVALID_DATA,
+                "Cannot skip STOP as a Thrift value")
 
         elif ttype == TType.BOOL:
             self._read_bool()
@@ -575,6 +601,10 @@ class TCompactProtocol(TProtocolBase):
             for i in range(size):
                 self.skip(etype)
             self._read_collection_end()
+        else:
+            raise TProtocolException(
+                TProtocolException.INVALID_DATA,
+                f"Invalid type {ttype} while skipping a Thrift value")
 
 
 class TCompactProtocolFactory:

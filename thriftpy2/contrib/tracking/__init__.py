@@ -3,12 +3,15 @@ Tracking support similar to twitter finagle-thrift.
 
 Note: When using tracking, every client should have a corresponding
 server processor.
+
+Deprecated: this module will be removed in a future release.
 """
 
 from __future__ import annotations
 
 import os.path
 import time
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -17,6 +20,13 @@ from ...thrift import TClient, TApplicationException, TMessageType, \
     TProcessor, TType
 from ...parser import load
 from .tracker import VersionMixin
+
+warnings.warn(
+    "thriftpy2.contrib.tracking is deprecated and will be removed in a "
+    "future release.",
+    DeprecationWarning,
+    stacklevel=2,
+)
 
 track_method = "__thriftpy_tracing_method_name__v2"
 track_thrift = load(os.path.join(os.path.dirname(__file__), "tracking.thrift"))

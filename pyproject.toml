@@ -1,12 +1,12 @@
 [build-system]
 requires = [
     "setuptools>=68",
-    "cython>=0.28.4,<4",
+    "cython>=0.29.33,<4",
 ]
 
 [project]
 name = "thriftpy2"
-version = "0.7.0"
+version = "0.8.0b1"
 description = "Pure python implementation of Apache Thrift."
 authors = [
     {name = "ThriftPy Organization", email = "gotzehsing@gmail.com"},
@@ -29,6 +29,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Python :: Implementation :: PyPy",
     "Topic :: Software Development",
@@ -47,6 +48,7 @@ dev = [
     "pytest-reraise",
     "pytest>=6.1.1,<8.2.0",
     "aiohttp>=3.8.0,<4.0.0",
+    "gunicorn",
 ]
 
 aiohttp = [

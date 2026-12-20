@@ -1,12 +1,16 @@
-from typing import Any
+from __future__ import annotations
 
-from thriftpy2.thrift import TType
+from typing import TYPE_CHECKING, Any
+
+from thriftpy2.thrift import TPayload, TType
 
 from thriftpy2.protocol.exc import TProtocolException
 from thriftpy2.protocol.binary import (
+    DEFAULT_MAX_DEPTH,
     VERSION_MASK,
     VERSION_1,
     TYPE_MASK,
+    check_depth,
     unpack_i8,
     unpack_i16,
     unpack_i32,
@@ -18,10 +22,14 @@ from thriftpy2.protocol.binary import (
 
 from .base import TAsyncProtocolBase
 
+if TYPE_CHECKING:
+    from ..transport.base import TAsyncTransportBase
+
 BIN_TYPES = (TType.STRING, TType.BINARY)
 
 
-async def read_message_begin(inbuf, strict=True):
+async def read_message_begin(inbuf: TAsyncTransportBase,
+                             strict: bool = True) -> tuple[str, int, int]:
     sz = unpack_i32(await inbuf.read(4))
     if sz < 0:
         version = sz & VERSION_MASK
@@ -39,7 +47,7 @@ async def read_message_begin(inbuf, strict=True):
             raise TProtocolException(type=TProtocolException.BAD_VERSION,
                                      message='No protocol version header')
 
-        name = await inbuf.read(sz)
+        name = (await inbuf.read(sz)).decode('utf-8')
         type_ = unpack_i8(await inbuf.read(1))
 
     seqid = unpack_i32(await inbuf.read(4))
@@ -47,7 +55,7 @@ async def read_message_begin(inbuf, strict=True):
     return name, type_, seqid
 
 
-async def read_field_begin(inbuf):
+async def read_field_begin(inbuf: TAsyncTransportBase) -> tuple[int, int]:
     f_type = unpack_i8(await inbuf.read(1))
     if f_type == TType.STOP:
         return f_type, 0
@@ -55,21 +63,24 @@ async def read_field_begin(inbuf):
     return f_type, unpack_i16(await inbuf.read(2))
 
 
-async def read_list_begin(inbuf):
+async def read_list_begin(inbuf: TAsyncTransportBase) -> tuple[int, int]:
     e_type = unpack_i8(await inbuf.read(1))
     sz = unpack_i32(await inbuf.read(4))
     return e_type, sz
 
 
-async def read_map_begin(inbuf):
+async def read_map_begin(
+    inbuf: TAsyncTransportBase,
+) -> tuple[int, int, int]:
     k_type = unpack_i8(await inbuf.read(1))
     v_type = unpack_i8(await inbuf.read(1))
     sz = unpack_i32(await inbuf.read(4))
     return k_type, v_type, sz
 
 
-async def read_val(inbuf, ttype, spec: Any = None, decode_response=True,
-                   strict_decode=False):
+async def read_val(inbuf: TAsyncTransportBase, ttype: int, spec: Any = None,
+                   decode_response: bool = True, strict_decode: bool = False,
+                   budget: int = DEFAULT_MAX_DEPTH) -> Any:
     if ttype == TType.BOOL:
         return bool(unpack_i8(await inbuf.read(1)))
 
@@ -112,19 +123,21 @@ async def read_val(inbuf, ttype, spec: Any = None, decode_response=True,
         else:
             v_type, v_spec = spec, None
 
+        check_depth(budget, " while reading a Thrift container")
+        budget -= 1
         result = []
         r_type, sz = await read_list_begin(inbuf)
         # the v_type is useless here since we already get it from spec
         if (r_type != v_type
                 and not (r_type in BIN_TYPES and v_type in BIN_TYPES)):
             for _ in range(sz):
-                await skip(inbuf, r_type)
+                await skip(inbuf, r_type, budget)
             return []
 
         for i in range(sz):
             result.append(
                 await read_val(inbuf, v_type, v_spec, decode_response,
-                               strict_decode)
+                               strict_decode, budget)
             )
         return result
 
@@ -141,41 +154,48 @@ async def read_val(inbuf, ttype, spec: Any = None, decode_response=True,
         else:
             v_type, v_spec = spec[1]
 
+        check_depth(budget, " while reading a Thrift container")
+        budget -= 1
         result = {}
         sk_type, sv_type, sz = await read_map_begin(inbuf)
-        if sk_type in BIN_TYPES:
-            sk_type = k_type
-        if sv_type in BIN_TYPES:
-            sv_type = v_type
-        if sk_type != k_type or sv_type != v_type:
+        k_mismatch = sk_type != k_type and not (
+            sk_type in BIN_TYPES and k_type in BIN_TYPES)
+        v_mismatch = sv_type != v_type and not (
+            sv_type in BIN_TYPES and v_type in BIN_TYPES)
+        if k_mismatch or v_mismatch:
             for _ in range(sz):
-                await skip(inbuf, sk_type)
-                await skip(inbuf, sv_type)
+                await skip(inbuf, sk_type, budget)
+                await skip(inbuf, sv_type, budget)
             return {}
 
         for i in range(sz):
             k_val = await read_val(inbuf, k_type, k_spec, decode_response,
-                                   strict_decode)
+                                   strict_decode, budget)
             v_val = await read_val(inbuf, v_type, v_spec, decode_response,
-                                   strict_decode)
+                                   strict_decode, budget)
             result[k_val] = v_val
 
         return result
 
     elif ttype == TType.STRUCT:
         obj = spec()
-        await read_struct(inbuf, obj, decode_response, strict_decode)
+        await read_struct(inbuf, obj, decode_response, strict_decode, budget)
         return obj
 
 
-async def read_struct(inbuf, obj, decode_response=True, strict_decode=False):
+async def read_struct(inbuf: TAsyncTransportBase, obj: TPayload,
+                      decode_response: bool = True,
+                      strict_decode: bool = False,
+                      budget: int = DEFAULT_MAX_DEPTH) -> None:
+    check_depth(budget, " while reading a Thrift struct")
+    budget -= 1
     while True:
         f_type, fid = await read_field_begin(inbuf)
         if f_type == TType.STOP:
             break
 
         if fid not in obj.thrift_spec:
-            await skip(inbuf, f_type)
+            await skip(inbuf, f_type, budget)
             continue
 
         if len(obj.thrift_spec[fid]) == 3:
@@ -184,21 +204,23 @@ async def read_struct(inbuf, obj, decode_response=True, strict_decode=False):
         else:
             sf_type, f_name, f_container_spec, f_req = obj.thrift_spec[fid]
 
-        # it really should equal here. but since we already wasted
-        # space storing the duplicate info, let's check it.
+        # STRING and BINARY are interchangeable on the wire, anything else
+        # that does not match the spec is skipped.
         if f_type != sf_type:
-            if f_type in BIN_TYPES:
+            if f_type in BIN_TYPES and sf_type in BIN_TYPES:
                 f_type = sf_type
             else:
-                await skip(inbuf, f_type)
+                await skip(inbuf, f_type, budget)
                 continue
 
         _buf = await read_val(
-            inbuf, f_type, f_container_spec, decode_response, strict_decode)
+            inbuf, f_type, f_container_spec, decode_response, strict_decode,
+            budget)
         setattr(obj, f_name, _buf)
 
 
-async def skip(inbuf, ftype):
+async def skip(inbuf: TAsyncTransportBase, ftype: int,
+               budget: int = DEFAULT_MAX_DEPTH) -> None:
     if ftype == TType.BOOL or ftype == TType.BYTE:
         await inbuf.read(1)
 
@@ -219,77 +241,91 @@ async def skip(inbuf, ftype):
         await inbuf.read(unpack_i32(_size))
 
     elif ftype == TType.SET or ftype == TType.LIST:
+        check_depth(budget, " while skipping a Thrift container")
         v_type, sz = await read_list_begin(inbuf)
         for i in range(sz):
-            await skip(inbuf, v_type)
+            await skip(inbuf, v_type, budget - 1)
 
     elif ftype == TType.MAP:
+        check_depth(budget, " while skipping a Thrift container")
         k_type, v_type, sz = await read_map_begin(inbuf)
         for i in range(sz):
-            await skip(inbuf, k_type)
-            await skip(inbuf, v_type)
+            await skip(inbuf, k_type, budget - 1)
+            await skip(inbuf, v_type, budget - 1)
 
     elif ftype == TType.STRUCT:
+        check_depth(budget, " while skipping a Thrift struct")
         while True:
             f_type, fid = await read_field_begin(inbuf)
             if f_type == TType.STOP:
                 break
-            await skip(inbuf, f_type)
+            await skip(inbuf, f_type, budget - 1)
+    else:
+        raise TProtocolException(
+            TProtocolException.INVALID_DATA,
+            f"Invalid type {ftype} while skipping a Thrift value")
 
 
 class TAsyncBinaryProtocol(TAsyncProtocolBase):
     """Binary implementation of the Thrift protocol driver."""
 
-    def __init__(self, trans,
-                 strict_read=True, strict_write=True,
-                 decode_response=True, strict_decode=False):
+    def __init__(self, trans: TAsyncTransportBase,
+                 strict_read: bool = True, strict_write: bool = True,
+                 decode_response: bool = True, strict_decode: bool = False,
+                 max_depth: int = DEFAULT_MAX_DEPTH) -> None:
         TAsyncProtocolBase.__init__(self, trans)
         self.strict_read = strict_read
         self.strict_write = strict_write
         self.decode_response = decode_response
         self.strict_decode = strict_decode
+        self.max_depth = max_depth
 
-    async def skip(self, ttype):
-        await skip(self.trans, ttype)
+    async def skip(self, ttype: int) -> None:
+        await skip(self.trans, ttype, self.max_depth)
 
-    async def read_message_begin(self):
+    async def read_message_begin(self) -> tuple[str, int, int]:
         api, ttype, seqid = await read_message_begin(
             self.trans, strict=self.strict_read)
         return api, ttype, seqid
 
-    async def read_message_end(self):
+    async def read_message_end(self) -> None:
         pass
 
-    def write_message_begin(self, name, ttype, seqid):
+    def write_message_begin(self, name: str, ttype: int, seqid: int) -> None:
         write_message_begin(
             self.trans, name, ttype,
             seqid, strict=self.strict_write
         )
 
-    def write_message_end(self):
+    def write_message_end(self) -> None:
         pass
 
-    async def read_struct(self, obj):
+    async def read_struct(self, obj: TPayload) -> None:
         return await read_struct(self.trans, obj, self.decode_response,
-                                 self.strict_decode)
+                                 self.strict_decode, self.max_depth)
 
-    def write_struct(self, obj):
-        write_val(self.trans, TType.STRUCT, obj)
+    def write_struct(self, obj: TPayload) -> None:
+        write_val(self.trans, TType.STRUCT, obj, budget=self.max_depth)
 
 
 class TAsyncBinaryProtocolFactory:
-    def __init__(self, strict_read=True, strict_write=True,
-                 decode_response=True, strict_decode=False):
+    def __init__(self, strict_read: bool = True, strict_write: bool = True,
+                 decode_response: bool = True, strict_decode: bool = False,
+                 max_depth: int = DEFAULT_MAX_DEPTH) -> None:
         self.strict_read = strict_read
         self.strict_write = strict_write
         self.decode_response = decode_response
         self.strict_decode = strict_decode
+        self.max_depth = max_depth
 
-    def get_protocol(self, trans):
+    def get_protocol(
+        self, trans: TAsyncTransportBase
+    ) -> TAsyncBinaryProtocol:
         return TAsyncBinaryProtocol(
             trans,
             self.strict_read,
             self.strict_write,
             self.decode_response,
             self.strict_decode,
+            self.max_depth,
         )

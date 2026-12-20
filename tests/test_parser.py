@@ -367,6 +367,22 @@ def test_e_load_fp():
                 'from file like object.') == str(excinfo.value)
 
 
+def test_set_type():
+    thrift = load(TEST_DIR / 'parser-cases/set_type.thrift')
+    assert thrift.Set.thrift_spec == {
+        1: (TType.SET, 'a_set', TType.STRING, True)}
+
+
+def test_recursive_definition():
+    thrift = load(TEST_DIR / 'parser-cases/recursive_definition.thrift')
+    assert thrift.Bar.thrift_spec == {
+        1: (TType.STRUCT, 'test', thrift.Foo, False)}
+    assert thrift.Foo.thrift_spec == {
+        1: (TType.STRUCT, 'test', thrift.Bar, False),
+        2: (TType.LIST, 'some_int', TType.I32, False)}
+    assert thrift.SOME_INT == [1, 2, 3]
+
+
 def test_recursive_union():
     thrift = load(TEST_DIR / 'parser-cases/recursive_union.thrift')
     assert thrift.Dynamic.thrift_spec == {
@@ -494,3 +510,18 @@ def test_thrift_in_include_path():
 
 def test_issue_121():
     load(TEST_DIR / 'parser-cases/issue_121.thrift')
+
+
+def test_issue_177():
+    with pytest.raises(ThriftParserError) as excinfo:
+        load(TEST_DIR / 'parser-cases/issue_177.thrift')
+    assert "No type found: 'issue_177_include.invalidType'" in str(excinfo.value)
+
+
+def test_issue_177_through_non_module():
+    # 'NEG' is a const, so nothing can be looked up behind it. This must be
+    # reported as a parser error naming the whole reference, not leak the
+    # placeholder lookup as a KeyError.
+    with pytest.raises(ThriftParserError) as excinfo:
+        load(TEST_DIR / 'parser-cases/issue_177_deep.thrift')
+    assert "No type found: 'issue_177_deep_include.NEG.Foo'" in str(excinfo.value)

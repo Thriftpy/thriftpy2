@@ -1,19 +1,19 @@
 import asyncio
 import contextlib
 import os
-import random
 import socket
 import sys
 import threading
 import time
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 import thriftpy2
 from thriftpy2.contrib.aio.protocol import (TAsyncBinaryProtocolFactory,
                                             TAsyncCompactProtocolFactory)
+from thriftpy2.contrib.aio.socket import TAsyncSocket
 from thriftpy2.contrib.aio.transport import (TAsyncBufferedTransportFactory,
                                              TAsyncFramedTransportFactory)
 from thriftpy2.rpc import make_aio_client, make_aio_server
@@ -100,6 +100,17 @@ def _create_person():
     return alice
 
 
+def _start_in_thread(server, timeout=5.0):
+    """Run ``server.serve()`` in a daemon thread and wait until it listens."""
+    thread = threading.Thread(target=server.serve, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + timeout
+    while server.server is None:
+        if not thread.is_alive() or time.monotonic() > deadline:
+            raise RuntimeError("aio server failed to start")
+        time.sleep(0.01)
+
+
 class _TestAIO:
     # Base test case for all async tests
     TRANSPORT_FACTORY = NotImplemented
@@ -134,10 +145,7 @@ class _TestAIO:
             loop=asyncio.new_event_loop(),
             **cls.server_kwargs(),
         )
-        st = threading.Thread(target=cls.server.serve)
-        st.daemon = True
-        st.start()
-        time.sleep(0.1)
+        _start_in_thread(cls.server)
 
     @classmethod
     def _start_ipv6_server(cls):
@@ -150,10 +158,7 @@ class _TestAIO:
             socket_family=socket.AF_INET6,
             **cls.ipv6_server_kwargs(),
         )
-        st = threading.Thread(target=cls.ipv6_server.serve)
-        st.daemon = True
-        st.start()
-        time.sleep(0.1)
+        _start_in_thread(cls.ipv6_server)
 
     @classmethod
     def server_kwargs(cls):
@@ -273,9 +278,20 @@ class SSLServerMixin:
 
     @classmethod
     def setup_class(cls):
-        cls.port = random.randint(55000, 56000)
-        cls.ipv6_port = random.randint(56000, 57000)
+        # bind to port 0 and read back what the kernel picked
+        cls.port = 0
+        cls.ipv6_port = 0
         super().setup_class()
+
+    @classmethod
+    def _start_server(cls):
+        super()._start_server()
+        cls.port = cls.server.server.sockets[0].getsockname()[1]
+
+    @classmethod
+    def _start_ipv6_server(cls):
+        super()._start_ipv6_server()
+        cls.ipv6_port = cls.ipv6_server.server.sockets[0].getsockname()[1]
 
     @classmethod
     def server_kwargs(cls):
@@ -360,6 +376,59 @@ class TestAIOFramedCompactSSL(SSLServerMixin, TestAIOFramedCompact):
     pass
 
 
+@pytest.mark.parametrize("use_unix_socket", [False, True])
+@pytest.mark.asyncio
+async def test_server_client_timeout_is_idle_timeout(use_unix_socket):
+    """client_timeout bounds idle time between reads, not connection age."""
+    if use_unix_socket:
+        server_kwargs = {"unix_socket": "/tmp/aio_thriftpy_idle_timeout.sock"}
+    else:
+        server_kwargs = {"host": "127.0.0.1", "port": 0}
+    server = make_aio_server(
+        addressbook.AddressBookService,
+        Dispatcher(),
+        client_timeout=500,
+        loop=asyncio.new_event_loop(),
+        **server_kwargs,
+    )
+    _start_in_thread(server)
+    try:
+        if use_unix_socket:
+            client_kwargs = server_kwargs
+        else:
+            port = server.trans.raw_sock.getsockname()[1]
+            client_kwargs = {"host": "127.0.0.1", "port": port}
+
+        c = await make_aio_client(addressbook.AddressBookService,
+                                  **client_kwargs)
+        try:
+            # a long lived connection that keeps making requests stays open
+            for _ in range(5):
+                await asyncio.sleep(0.1)
+                await c.ping()
+            # a request whose handler runs longer than client_timeout
+            # is not cut short
+            assert await c.sleep(1000) is True
+        finally:
+            c.close()
+
+        # an idle connection is closed by the server after client_timeout,
+        # well before the 3s default that would apply if the value were
+        # dropped on the way to the server socket
+        if use_unix_socket:
+            reader, writer = await asyncio.open_unix_connection(
+                server_kwargs["unix_socket"])
+        else:
+            reader, writer = await asyncio.open_connection(
+                "127.0.0.1", port)
+        try:
+            assert await asyncio.wait_for(reader.read(1), 2) == b""
+        finally:
+            writer.close()
+    finally:
+        server.loop.call_soon_threadsafe(server.loop.stop)
+
+
 @pytest.mark.asyncio
 async def test_client_connect_timeout():
     with pytest.raises(TTransportException):
@@ -369,6 +438,48 @@ async def test_client_connect_timeout():
             connect_timeout=1000
         )
         await c.hello('test')
+
+
+async def _slow_io(*args):
+    await asyncio.sleep(0.1)
+    return b"x"
+
+
+def _slow_socket(socket_timeout, connect_timeout):
+    """Create a connected-like TAsyncSocket whose read and drain take 100ms."""
+    sock = TAsyncSocket(socket_timeout=socket_timeout,
+                        connect_timeout=connect_timeout)
+    sock.reader = AsyncMock(spec=asyncio.StreamReader)
+    sock.reader.read.side_effect = _slow_io
+    sock.writer = AsyncMock(spec=asyncio.StreamWriter)
+    sock.writer.drain.side_effect = _slow_io
+    return sock
+
+
+@pytest.mark.asyncio
+async def test_client_read_uses_socket_timeout():
+    sock = _slow_socket(socket_timeout=10, connect_timeout=1000)
+    with pytest.raises(asyncio.TimeoutError):
+        await sock.read(1)
+
+
+@pytest.mark.asyncio
+async def test_client_flush_uses_socket_timeout():
+    sock = _slow_socket(socket_timeout=10, connect_timeout=1000)
+    with pytest.raises(asyncio.TimeoutError):
+        await sock.flush()
+
+
+@pytest.mark.asyncio
+async def test_client_read_without_socket_timeout():
+    sock = _slow_socket(socket_timeout=None, connect_timeout=10)
+    assert await sock.read(1) == b"x"
+
+
+@pytest.mark.asyncio
+async def test_client_flush_without_socket_timeout():
+    sock = _slow_socket(socket_timeout=None, connect_timeout=10)
+    await sock.flush()
 
 
 class TestDeprecatedTimeoutKwarg:
@@ -381,13 +492,14 @@ class TestDeprecatedTimeoutKwarg:
     """
     def setup_method(self):
         # Create and apply a fresh patch for each test.
-        self.async_sock = patch(
+        self.patcher = patch(
             'thriftpy2.contrib.aio.rpc.TAsyncSocket',
             side_effect=RuntimeError,
-        ).__enter__()
+        )
+        self.async_sock = self.patcher.start()
 
     def teardown_method(self):
-        self.async_sock.__exit__()  # Clean up patch
+        self.patcher.stop()
 
     @pytest.mark.asyncio
     async def test_no_timeout_given(self):

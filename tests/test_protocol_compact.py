@@ -3,6 +3,7 @@ from io import BytesIO
 import pytest
 
 from thriftpy2.protocol import compact
+from thriftpy2.protocol.exc import TProtocolException
 from thriftpy2.thrift import TPayload, TType
 from thriftpy2.utils import hexlify
 
@@ -104,6 +105,18 @@ def test_unpack_string():
     b, proto = gen_proto(b'\x0c\xe4\xbd\xa0\xe5\xa5'
                          b'\xbd\xe4\xb8\x96\xe7\x95\x8c')
     assert '你好世界' == proto._read_val(TType.STRING)
+
+
+def test_pack_binary():
+    b, proto = gen_proto()
+    proto._write_val(TType.BINARY, "你好世界".encode("utf-8"))
+    assert "0c e4 bd a0 e5 a5 bd e4 b8 96 e7 95 8c" == \
+           hexlify(b.getvalue())
+
+    b1, proto1 = gen_proto()
+    proto1._write_val(TType.BINARY, "你好世界")
+    assert "0c e4 bd a0 e5 a5 bd e4 b8 96 e7 95 8c" == \
+           hexlify(b1.getvalue())
 
 
 def test_unpack_binary():
@@ -269,3 +282,31 @@ def test_write_huge_struct():
     b, proto = gen_proto()
     item = TItem(id=12345, phones=["1234567890"] * 100000)
     proto.write_struct(item)
+
+
+# Compact type 0xd is unassigned and must be rejected while reading a
+# field header or a container header.
+INVALID_TYPE_CASES = {
+    "field": b"\x3d\x00",
+    "list": b"\x39\x1d\x00",
+    "set": b"\x3a\x1d\x00",
+    "map_key": b"\x3b\x01\xd3\x00",
+    "map_value": b"\x3b\x01\x3d\x00",
+}
+
+
+@pytest.mark.parametrize("data", list(INVALID_TYPE_CASES.values()),
+                         ids=list(INVALID_TYPE_CASES))
+def test_read_struct_rejects_invalid_type(data):
+    _, proto = gen_proto(data)
+    with pytest.raises(TProtocolException) as exc:
+        proto.read_struct(TItem())
+    assert exc.value.type == TProtocolException.INVALID_DATA
+
+
+@pytest.mark.parametrize("ttype", [TType.STOP, 5])
+def test_skip_rejects_invalid_type(ttype):
+    _, proto = gen_proto()
+    with pytest.raises(TProtocolException) as exc:
+        proto.skip(ttype)
+    assert exc.value.type == TProtocolException.INVALID_DATA

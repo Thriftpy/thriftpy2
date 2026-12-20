@@ -1,6 +1,5 @@
 import json
 import sys
-import time
 from io import BytesIO
 from multiprocessing import Process
 from pathlib import Path
@@ -17,6 +16,8 @@ from thriftpy2.rpc import make_server as make_rpc_server, \
 from thriftpy2.thrift import TProcessor, TType
 from thriftpy2.transport import TMemoryBuffer
 from thriftpy2.transport.buffered import TBufferedTransportFactory
+
+from _helpers import free_port, wait_for_port
 
 TEST_DIR = Path(__file__).parent
 
@@ -128,6 +129,22 @@ def test_thrift_transport():
            json.loads(final_data.decode('utf8'))[4]['0']
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+def test_read_map_of_doubles(streaming):
+    test_thrift = thriftpy2.load(
+        TEST_DIR / "apache_json_test.thrift",
+        module_name="test_thrift"
+    )
+    payload = b'[1,"test",1,0,{"25":{"map":["dbl","dbl",1,{"1.5":2.75}]}}]'
+    trans = TFileObjectTransport(BytesIO(payload)) if streaming else TMemoryBuffer(payload)
+    reader = TApacheJSONProtocol(trans)
+    reader.read_message_begin()
+    obj = test_thrift.Test()
+    reader.read_struct(obj)
+    assert obj.tmap_of_double2double == {1.5: 2.75}
+    assert isinstance(obj.tmap_of_double2double[1.5], float)
+
+
 def test_streaming_parse_backslash_string():
     """Regression: a JSON string containing a single backslash used to break
     the old byte-by-byte scanner because it treated the closing quote of
@@ -161,12 +178,14 @@ def test_client(server_func):
         def test(t):
             return t
 
+    port = free_port()
+
     def run_server():
         server = make_http_server(
             test_thrift.TestService,
             handler=Handler(),
             host='localhost',
-            port=9090,
+            port=port,
             proto_factory=TApacheJSONProtocolFactory(),
             trans_factory=TBufferedTransportFactory()
         )
@@ -174,7 +193,7 @@ def test_client(server_func):
 
     proc = Process(target=run_server, )
     proc.start()
-    time.sleep(0.25)
+    wait_for_port(port, host='localhost')
 
     try:
         test_object = test_thrift.Test(
@@ -188,7 +207,7 @@ def test_client(server_func):
         client = make_http_client(
             test_thrift.TestService,
             host='localhost',
-            port=9090,
+            port=port,
             proto_factory=TApacheJSONProtocolFactory(),
             trans_factory=TBufferedTransportFactory()
         )
@@ -196,4 +215,65 @@ def test_client(server_func):
         assert recursive_vars(res) == recursive_vars(test_object)
     finally:
         proc.terminate()
-    time.sleep(1)
+        proc.join()
+
+
+def test_consecutive_messages_on_same_transport():
+    class Struct(thriftpy2.thrift.TPayload):
+        thrift_spec = {1: (TType.STRING, "a", False)}
+        default_spec = [("a", None)]
+
+    obuf = TMemoryBuffer()
+    writer = TApacheJSONProtocol(obuf)
+    for name in ("first", "second"):
+        writer.write_message_begin(name, 1, 1)
+        writer.write_struct(Struct(a=name))
+        writer.write_message_end()
+
+    reader = TApacheJSONProtocol(TMemoryBuffer(obuf.getvalue()))
+    seen = []
+    for _ in range(2):
+        name, _, _ = reader.read_message_begin()
+        obj = Struct()
+        reader.read_struct(obj)
+        reader.read_message_end()
+        seen.append((name, obj.a))
+
+    assert seen == [("first", "first"), ("second", "second")]
+
+
+def test_nested_containers_round_trip():
+    class Foo(thriftpy2.thrift.TPayload):
+        thrift_spec = {1: (TType.STRING, "bar", False)}
+        default_spec = [("bar", None)]
+
+    class Nested(thriftpy2.thrift.TPayload):
+        thrift_spec = {
+            1: (TType.LIST, "ll", (TType.LIST, TType.I32), False),
+            2: (TType.MAP, "m",
+                (TType.STRING, (TType.LIST, (TType.LIST, TType.I32))), False),
+            3: (TType.LIST, "lf", (TType.LIST, (TType.STRUCT, Foo)), False),
+        }
+        default_spec = [(v[1], None) for v in thrift_spec.values()]
+
+    obj = Nested(ll=[[1, 2], [3]], m={"k": [[1], [2, 3]]},
+                 lf=[[Foo(bar="x")], []])
+
+    obuf = TMemoryBuffer()
+    writer = TApacheJSONProtocol(obuf)
+    writer.write_message_begin("nested", 1, 1)
+    writer.write_struct(obj)
+    writer.write_message_end()
+
+    doc = json.loads(obuf.getvalue().decode("utf8"))[4]
+    assert doc["1"] == {"lst": ["lst", 2, ["i32", 2, 1, 2], ["i32", 1, 3]]}
+    assert doc["3"] == {
+        "lst": ["lst", 2, ["rec", 1, {"1": {"str": "x"}}], ["rec", 0]]}
+
+    reader = TApacheJSONProtocol(TMemoryBuffer(obuf.getvalue()))
+    reader.read_message_begin()
+    result = Nested()
+    reader.read_struct(result)
+    reader.read_message_end()
+
+    assert recursive_vars(result) == recursive_vars(obj)

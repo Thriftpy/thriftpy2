@@ -18,7 +18,7 @@ jobs:
       matrix:
         python-version: [
           "3.10", "3.11", "3.12",
-          "3.13", "3.13t", "3.14", "3.14t",
+          "3.13", "3.13t", "3.14", "3.14t", "3.15", "3.15t",
           "pypy3.10", "pypy3.11",
         ]
         os: ["ubuntu-24.04", "windows-latest", "windows-11-arm"]
@@ -31,9 +31,9 @@ jobs:
             python-version: "pypy3.11"
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
         python-version: ${{ matrix.python-version }}
     - name: Install dependencies
@@ -51,11 +51,31 @@ jobs:
         cd tests
         pytest -v
 
+  freebsd:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v7
+    - name: Test on FreeBSD
+      uses: vmactions/freebsd-vm@v1.5.9
+      with:
+        release: "15.1"
+        copyback: false
+        prepare: |
+          pkg upgrade -y
+          pkg install -y python312 py312-pip py312-aiohttp
+        run: |
+          python3.12 -m pip install -e ".[dev]"
+          # The Cython extensions fall back to pure Python silently on import
+          # failure, so make sure they actually load.
+          python3.12 -c "import thriftpy2.protocol.cybin.cybin, thriftpy2.transport.framed.cyframed"
+          cd tests
+          python3.12 -m pytest -v
+
   typecheck:
     runs-on: ubuntu-24.04
     steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-python@v5
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v7
       with:
         python-version: "3.13"
     - name: Install dependencies

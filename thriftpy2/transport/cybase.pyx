@@ -1,5 +1,6 @@
 # cython: freethreading_compatible = True
 
+from libc.limits cimport INT_MAX
 from libc.stdlib cimport malloc, free
 from libc.string cimport memcpy, memmove
 
@@ -39,6 +40,9 @@ cdef class TCyBuffer(object):
         remain = cap - self.cur
 
         if remain < sz:
+            # the new size must still fit in the int fields of the buffer
+            if <long long>sz - remain + self.buf_size > INT_MAX:
+                return -1
             if self.grow(sz - remain + self.buf_size) != 0:
                 return -1
 
@@ -93,7 +97,9 @@ cdef class TCyBuffer(object):
         if min_size % self.buf_size != 0:
             multiples += 1
 
-        cdef int new_size = self.buf_size * multiples
+        cdef long long new_size = <long long>self.buf_size * multiples
+        if new_size > INT_MAX:
+            return -1
         cdef char *new_buf = <char*>malloc(new_size)
         if new_buf == NULL:
             return -1

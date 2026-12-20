@@ -1,5 +1,6 @@
 # cython: freethreading_compatible = True
 
+from libc.limits cimport INT_MAX
 from libc.string cimport memcpy
 from libc.stdlib cimport malloc, free
 from thriftpy2.transport.cybase cimport (
@@ -45,6 +46,9 @@ cdef class TCyMemoryBuffer(CyTransportBase):
         cdef Py_buffer in_buffer
         PyObject_GetBuffer(data, &in_buffer, PyBUF_SIMPLE | PyBUF_ANY_CONTIGUOUS)
         try:
+            # the buffer sizes are int, a longer input must not be truncated
+            if in_buffer.len > INT_MAX:
+                raise MemoryError("Write to memory error")
             self.c_write(<char *>in_buffer.buf, in_buffer.len)
         finally:
             PyBuffer_Release(&in_buffer)
@@ -62,10 +66,6 @@ cdef class TCyMemoryBuffer(CyTransportBase):
             return out[:size]
         finally:
             free(out)
-
-    cdef _setvalue(self, int sz, const char *value):
-        self.buf.clean()
-        self.buf.write(sz, value)
 
     def read(self, sz):
         # short reads are allowed here so this buffer can sit underneath a
@@ -101,4 +101,5 @@ cdef class TCyMemoryBuffer(CyTransportBase):
     def setvalue(self, value):
         if isinstance(value, unicode):
             value = (<unicode>value).encode('utf-8')
-        self._setvalue(len(value), value)
+        self.buf.clean()
+        self.c_write_buffer(value)
