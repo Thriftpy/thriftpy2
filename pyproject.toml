@@ -1,7 +1,7 @@
 [build-system]
 requires = [
     "setuptools>=68",
-    "cython>=0.29.31,<4",
+    "cython>=0.29.33,<4",
 ]
 
 [project]

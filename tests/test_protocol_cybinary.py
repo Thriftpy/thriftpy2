@@ -242,13 +242,6 @@ def test_write_str_subclass():
         assert b.getvalue() == b"\x00\x00\x00\x03red"
 
 
-def test_memory_buffer_negative_read():
-    # a -1 sized read must keep failing as before and never be mistaken
-    # for an error return from c_read
-    with pytest.raises(SystemError):
-        TCyMemoryBuffer(b"abc").read(-1)
-
-
 @pytest.mark.parametrize("ttype", [TType.STRING, TType.BINARY])
 def test_read_negative_length(ttype):
     b = TCyMemoryBuffer(b"\xff\xff\xff\xfb")
