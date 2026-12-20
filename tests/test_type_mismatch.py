@@ -112,3 +112,9 @@ if CYTHON:
     class CyMismatchTestCase(MismatchTestCase):
         BUFFER = TCyMemoryBuffer
         PROTO = TCyBinaryProtocol
+
+    from thriftpy2.protocol.cycompact import TCyCompactProtocol
+
+    class CyCompactMismatchTestCase(MismatchTestCase):
+        BUFFER = TCyMemoryBuffer
+        PROTO = TCyCompactProtocol
