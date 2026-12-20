@@ -15,6 +15,7 @@ v3            test_tracked_client_v3_native_server test_tracked_client_v3_tracke
 '''  # noqa
 
 import contextlib
+import importlib
 import multiprocessing
 import os
 import pickle
@@ -31,8 +32,9 @@ except ImportError:
 
 import pytest
 
-from thriftpy2.contrib.tracking import TTrackedProcessor, TTrackedClient, \
-    TrackerBase, track_thrift
+with pytest.warns(DeprecationWarning):
+    from thriftpy2.contrib.tracking import TTrackedProcessor, \
+        TTrackedClient, TrackerBase, track_thrift
 from thriftpy2.contrib.tracking.tracker import ctx
 
 from thriftpy2.thrift import TProcessorFactory, TClient, TProcessor
@@ -563,3 +565,16 @@ def test_tracked_client_v3_tracked_server_v2(
             "annotation": {},
             "meta": {},
         }
+
+
+def test_import_warns_deprecation(monkeypatch):
+    # drop the cached modules so the import runs again, monkeypatch puts
+    # the original ones back afterwards
+    monkeypatch.setattr(thriftpy2.contrib, "tracking",
+                        thriftpy2.contrib.tracking)
+    for name in list(sys.modules):
+        if name.startswith("thriftpy2.contrib.tracking"):
+            monkeypatch.delitem(sys.modules, name)
+
+    with pytest.warns(DeprecationWarning, match="contrib.tracking"):
+        importlib.import_module("thriftpy2.contrib.tracking")
