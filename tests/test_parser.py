@@ -546,3 +546,55 @@ def test_enum_default_value_declared_after_use(tmp_path):
     )
     thrift = load(path)
     assert thrift.A().t == 1
+
+
+def _load_forward_ref(tmp_path, name, source):
+    path = tmp_path / f'{name}.thrift'
+    path.write_text(source)
+    return load(path)
+
+
+def test_forward_const_ref_in_containers(tmp_path):
+    thrift = _load_forward_ref(
+        tmp_path, 'forward_container',
+        'const list<i32> L = [Type.AA, 2]\n'
+        'const set<i32> S = [Type.BB]\n'
+        'const map<i32, i32> M = {Type.AA: Type.BB}\n'
+        'struct A { 1: list<i32> t = [Type.AA] }\n'
+        'enum Type { AA = 1, BB = 2 }\n')
+    assert thrift.L == [1, 2]
+    assert thrift.S == {2}
+    assert thrift.M == {1: 2}
+    assert thrift.A().t == [1]
+
+
+def test_forward_const_ref_with_known_type(tmp_path):
+    thrift = _load_forward_ref(
+        tmp_path, 'forward_known_type',
+        'const i32 X = Type.AA\n'
+        'struct A { 1: i32 t = Type.BB }\n'
+        'enum Type { AA = 1, BB = 2 }\n')
+    assert thrift.X == 1
+    assert thrift.A().t == 2
+
+
+def test_forward_const_ref_in_service_arg_default(tmp_path):
+    thrift = _load_forward_ref(
+        tmp_path, 'forward_service_arg',
+        'service S {\n'
+        '    void f(1: Type t = Type.AA, 2: i32 u = Type.BB,\n'
+        '           3: list<i32> v = [Type.AA])\n'
+        '}\n'
+        'enum Type { AA = 1, BB = 2 }\n')
+    args = thrift.S.f_args()
+    assert (args.t, args.u, args.v) == (1, 2, [1])
+
+
+@pytest.mark.parametrize('source', [
+    'const list<i32> X = [Nope.AA]\n',
+    'struct A { 1: i32 t = Nope.AA }\n',
+    'service S { void f(1: i32 t = Nope.AA) }\n',
+])
+def test_undefined_const_ref_still_raises(tmp_path, source):
+    with pytest.raises(ThriftParserError, match="Can't find name 'Nope.AA'"):
+        _load_forward_ref(tmp_path, 'undefined_ref', source)

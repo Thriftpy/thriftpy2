@@ -206,6 +206,7 @@ def p_const_ref(p):
             # enum member used as a default value before the enum is defined.
             # Defer it like other forward references; it is resolved by
             # _fill_incomplete_ttype() once the whole file has been parsed.
+            p.parser.context.has_unknown_const_ref = True
             p[0] = ('UNKNOWN_CONST_REF', p[1], p.lineno(1))
             return
 
@@ -489,6 +490,7 @@ class ParseContext:
         self.thrift_stack = []
         self.include_dirs = ['.']
         self.incomplete_type = CurrentIncompleteType()
+        self.has_unknown_const_ref = False
         self.field_seq_implicit_id = itertools.count(start=-1, step=-1)
 
 
@@ -772,7 +774,8 @@ def _parse_data(data, thrift, context, lexer, parser, is_root):
             f"'{thrift.__thrift_file__}'") from None
     context.thrift_stack.pop()
 
-    if is_root and context.incomplete_type:
+    if is_root and (context.incomplete_type
+                    or context.has_unknown_const_ref):
         _fill_incomplete_ttype(thrift, thrift, context.incomplete_type)
 
 
@@ -784,6 +787,26 @@ def _fill_incomplete_ttype(tmodule, definition, incomplete_type):
     the second pass never relies on ambient state. Run at the root of the parse
     tree before the module is published to the cache.
     """
+    # resolve deferred const refs nested in container values, e.g. a
+    # list/map/set default or const containing a forward enum reference
+    if isinstance(definition, list):
+        return [_fill_incomplete_ttype(tmodule, v, incomplete_type)
+                for v in definition]
+    if isinstance(definition, (set, frozenset)):
+        return type(definition)(
+            _fill_incomplete_ttype(tmodule, v, incomplete_type)
+            for v in definition)
+    if isinstance(definition, dict):
+        return {_fill_incomplete_ttype(tmodule, k, incomplete_type):
+                _fill_incomplete_ttype(tmodule, v, incomplete_type)
+                for k, v in definition.items()}
+    # a struct constant/default may hold deferred refs in its fields
+    if isinstance(definition, TPayload):
+        for name, _ in getattr(type(definition), 'default_spec', []):
+            if hasattr(definition, name):
+                setattr(definition, name, _fill_incomplete_ttype(
+                    tmodule, getattr(definition, name), incomplete_type))
+        return definition
     # construct incomplete types' thrift_spec
     if isinstance(definition, tuple):
         # construct a constant reference that was not defined yet when it was
@@ -898,6 +921,17 @@ def _fill_incomplete_ttype(tmodule, definition, incomplete_type):
         for name, attr in definition.__dict__.items():
             if not hasattr(attr, "thrift_spec"):
                 continue
+            # argument/throws defaults live on the args/result payload
+            # classes, not on the service itself
+            default_spec = getattr(attr, 'default_spec', None)
+            if default_spec:
+                new_default_spec = [
+                    (n, _fill_incomplete_ttype(tmodule, v, incomplete_type))
+                    for n, v in default_spec
+                ]
+                if new_default_spec != default_spec:
+                    gen_init(attr, None, new_default_spec)
+                    attr.default_spec = new_default_spec
             for index, value in attr.thrift_spec.items():
                 attr.thrift_spec[index] = _fill_incomplete_ttype(
                     tmodule, value, incomplete_type)
@@ -977,7 +1011,26 @@ def _parse_seq(p):
         p[0] = []
 
 
+def _is_unknown_const_ref(v):
+    return (isinstance(v, tuple) and len(v) == 3
+            and v[0] == 'UNKNOWN_CONST_REF')
+
+
 def _cast(t: Any, linno: int = 0) -> Any:  # noqa
+    caster = _cast_inner(t, linno)
+
+    def _cast_value(v):
+        # A forward const/enum reference is deferred until the whole file
+        # has been parsed, whatever the (already known) target type is;
+        # _fill_incomplete_ttype() resolves it, or raises if undefined.
+        if _is_unknown_const_ref(v):
+            return v
+        return caster(v)
+
+    return _cast_value
+
+
+def _cast_inner(t: Any, linno: int = 0) -> Any:  # noqa
     match t:
         case int() if t < 0:
             return _lazy_cast_const(t, linno)
@@ -1064,8 +1117,7 @@ def _cast_list(t):
 
     def __cast_list(v):
         assert isinstance(v, list)
-        map(_cast(t[1]), v)
-        return v
+        return [_cast(t[1])(item) for item in v]
     return __cast_list
 
 
@@ -1076,10 +1128,7 @@ def _cast_set(t):
         if len(v) == 0 and isinstance(v, dict):
             v = set()
         assert isinstance(v, (list, set))
-        map(_cast(t[1]), v)
-        if not isinstance(v, set):
-            return set(v)
-        return v
+        return {_cast(t[1])(item) for item in v}
     return __cast_set
 
 
@@ -1088,10 +1137,8 @@ def _cast_map(t):
 
     def __cast_map(v):
         assert isinstance(v, dict)
-        for key in v:
-            v[_cast(t[1][0])(key)] = \
-                _cast(t[1][1])(v[key])
-        return v
+        return {_cast(t[1][0])(key): _cast(t[1][1])(value)
+                for key, value in v.items()}
     return __cast_map
 
 
