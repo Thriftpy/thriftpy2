@@ -2,11 +2,13 @@ import asyncio
 import contextlib
 import os
 import socket
+import ssl
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -480,6 +482,391 @@ async def test_client_read_without_socket_timeout():
 async def test_client_flush_without_socket_timeout():
     sock = _slow_socket(socket_timeout=None, connect_timeout=10)
     await sock.flush()
+
+
+@pytest.mark.asyncio
+async def test_client_open_async_connect_times_out_without_blocking():
+    open_started = asyncio.Event()
+
+    async def _stalled_connect(*args, **kwargs):
+        open_started.set()
+        await asyncio.sleep(10)
+
+    sock = TAsyncSocket(host="127.0.0.1", port=65530,
+                        connect_timeout=80, socket_timeout=5000)
+    loop = asyncio.get_running_loop()
+    ticks = 0
+
+    async def _ticker():
+        nonlocal ticks
+        await open_started.wait()
+        while True:
+            await asyncio.sleep(0.005)
+            ticks += 1
+
+    ticker_task = asyncio.create_task(_ticker())
+    try:
+        with patch.object(sock, "sock_factory", side_effect=_stalled_connect), \
+                patch.object(loop, "run_in_executor",
+                             side_effect=AssertionError("no thread pool")):
+            with pytest.raises(TTransportException) as exc_info:
+                await sock.open()
+    finally:
+        ticker_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await ticker_task
+
+    assert exc_info.value.type == TTransportException.NOT_OPEN
+    assert open_started.is_set()
+    assert ticks >= 3
+    assert not sock.is_open()
+    sock.close()
+
+
+@pytest.mark.asyncio
+async def test_client_open_falls_back_to_socket_timeout_when_connect_unset():
+    async def _stalled_connect(*args, **kwargs):
+        await asyncio.sleep(10)
+
+    sock = TAsyncSocket(host="127.0.0.1", port=65530,
+                        connect_timeout=None, socket_timeout=50)
+    with patch.object(sock, "sock_factory", side_effect=_stalled_connect):
+        with pytest.raises(TTransportException) as exc_info:
+            await asyncio.wait_for(sock.open(), timeout=1.0)
+    assert exc_info.value.type == TTransportException.NOT_OPEN
+    assert not sock.is_open()
+
+
+@pytest.mark.asyncio
+async def test_client_open_is_cancellable_immediately_without_executor():
+    started = asyncio.Event()
+
+    async def _stalled_connect(*args, **kwargs):
+        started.set()
+        await asyncio.sleep(100)
+
+    sock = TAsyncSocket(host="127.0.0.1", port=65530,
+                        connect_timeout=100 * 1000, socket_timeout=100 * 1000)
+    loop = asyncio.get_running_loop()
+
+    with patch.object(sock, "sock_factory", side_effect=_stalled_connect), \
+            patch.object(loop, "run_in_executor",
+                         side_effect=AssertionError("no thread pool")):
+        open_task = asyncio.create_task(sock.open())
+        started_wait = asyncio.create_task(started.wait())
+        done, _ = await asyncio.wait(
+            {open_task, started_wait},
+            timeout=1.0,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        started_wait.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await started_wait
+        if open_task in done:
+            await open_task
+        assert started.is_set()
+        open_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(open_task, timeout=1.0)
+
+    assert not sock.is_open()
+    sock.close()
+
+
+@pytest.mark.parametrize("socket_timeout", [5000, None])
+@pytest.mark.asyncio
+async def test_client_open_ssl_handshake_respects_connect_timeout(
+    socket_timeout,
+):
+    """A stalled TLS handshake bounds on connect_timeout, not socket_timeout."""
+    stop = asyncio.Event()
+
+    async def _stall_server(reader, writer):
+        try:
+            await stop.wait()
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(_stall_server, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    sock = TAsyncSocket(host="127.0.0.1", port=port,
+                        connect_timeout=50, socket_timeout=socket_timeout,
+                        ssl_context=ctx)
+    try:
+        start = asyncio.get_running_loop().time()
+        with pytest.raises(TTransportException) as exc_info:
+            await asyncio.wait_for(sock.open(), timeout=1.0)
+        elapsed = asyncio.get_running_loop().time() - start
+        assert exc_info.value.type == TTransportException.NOT_OPEN
+        assert elapsed < 0.8
+        assert not sock.is_open()
+        sock.close()
+    finally:
+        stop.set()
+        server.close()
+        await asyncio.sleep(0)
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_client_open_ignores_shorter_socket_timeout():
+    """Slow open succeeds within connect_timeout even if socket_timeout < open."""
+    closed = False
+    mock_writer = AsyncMock(spec=asyncio.StreamWriter)
+    mock_writer.get_extra_info.return_value = None
+    mock_writer.is_closing.side_effect = lambda: closed
+
+    def _mark_closed():
+        nonlocal closed
+        closed = True
+
+    mock_writer.close.side_effect = _mark_closed
+    mock_reader = AsyncMock(spec=asyncio.StreamReader)
+
+    async def _slow_open(*args, **kwargs):
+        await asyncio.sleep(0.06)
+        return mock_reader, mock_writer
+
+    sock = TAsyncSocket(host="127.0.0.1", port=9090,
+                        connect_timeout=1000, socket_timeout=10)
+    with patch.object(sock, "sock_factory", side_effect=_slow_open):
+        await sock.open()
+
+    assert sock.reader is mock_reader
+    assert sock.writer is mock_writer
+    assert sock.is_open()
+    sock.close()
+    assert not sock.is_open()
+    sock.close()
+    mock_writer.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_client_open_failure_leaves_socket_closed():
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", 0))
+    unused_port = probe.getsockname()[1]
+    probe.close()
+
+    sock = TAsyncSocket(host="127.0.0.1", port=unused_port,
+                        connect_timeout=500)
+    with pytest.raises(TTransportException) as exc_info:
+        await sock.open()
+    assert exc_info.value.type == TTransportException.NOT_OPEN
+    assert f"('127.0.0.1', {unused_port})" in exc_info.value.message
+    assert not sock.is_open()
+    sock.close()
+
+
+@pytest.mark.asyncio
+async def test_client_open_cleans_up_writer_if_sock_config_fails():
+    mock_writer = AsyncMock(spec=asyncio.StreamWriter)
+    mock_raw = Mock()
+    mock_raw.setsockopt.side_effect = OSError("setsockopt failed")
+    mock_writer.get_extra_info.return_value = mock_raw
+    mock_reader = AsyncMock(spec=asyncio.StreamReader)
+
+    async def _open_ok(*args, **kwargs):
+        return mock_reader, mock_writer
+
+    sock = TAsyncSocket(host="127.0.0.1", port=9090, connect_timeout=500)
+    with patch.object(sock, "sock_factory", side_effect=_open_ok):
+        with pytest.raises(TTransportException) as exc_info:
+            await sock.open()
+
+    assert exc_info.value.type == TTransportException.NOT_OPEN
+    mock_writer.close.assert_called_once()
+    assert not sock.is_open()
+
+
+@pytest.mark.parametrize("connect_timeout", [500, 0, None])
+@pytest.mark.asyncio
+async def test_client_open_loopback_no_executor_options_and_reopen(
+    connect_timeout,
+):
+    """Unmocked numeric TCP loopback open never uses run_in_executor."""
+    async def _noop_server(reader, writer):
+        try:
+            with contextlib.suppress(ConnectionError):
+                await reader.read(1)
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(_noop_server, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    loop = asyncio.get_running_loop()
+    sock = TAsyncSocket(host="127.0.0.1", port=port,
+                        connect_timeout=connect_timeout, socket_timeout=None)
+    try:
+        with patch.object(loop, "run_in_executor",
+                          side_effect=AssertionError("no thread pool")):
+            await sock.open()
+        assert sock.is_open()
+        assert sock.raw_sock is not None
+        nodelay = sock.raw_sock.getsockopt(
+            socket.IPPROTO_TCP, socket.TCP_NODELAY
+        )
+        keepalive = sock.raw_sock.getsockopt(
+            socket.SOL_SOCKET, socket.SO_KEEPALIVE
+        )
+        assert nodelay != 0
+        assert keepalive != 0
+
+        sock.set_timeout(250)
+        assert sock.socket_timeout == 0.25
+        assert sock.connect_timeout == 0.25
+        assert sock.raw_sock.gettimeout() == 0.0
+
+        # Re-opening closes the previous writer without leaking it.
+        first_writer = sock.writer
+        with patch.object(loop, "run_in_executor",
+                          side_effect=AssertionError("no thread pool")):
+            await sock.open()
+        assert first_writer.is_closing()
+        assert sock.is_open()
+
+        sock.close()
+        assert not sock.is_open()
+        sock.close()
+    finally:
+        sock.close()
+        server.close()
+        await asyncio.sleep(0)
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_client_open_unix_socket_options_and_close():
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp_dir:
+        sock_path = os.path.join(tmp_dir, "aio_open.sock")
+
+        async def _noop_server(reader, writer):
+            try:
+                with contextlib.suppress(ConnectionError):
+                    await reader.read(1)
+            finally:
+                writer.close()
+
+        server = await asyncio.start_unix_server(_noop_server, path=sock_path)
+        sock = TAsyncSocket(unix_socket=sock_path, connect_timeout=500)
+        try:
+            await sock.open()
+            assert sock.is_open()
+            assert sock.raw_sock is not None
+            keepalive = sock.raw_sock.getsockopt(
+                socket.SOL_SOCKET, socket.SO_KEEPALIVE
+            )
+            assert keepalive != 0
+            sock.close()
+            assert not sock.is_open()
+        finally:
+            sock.close()
+            server.close()
+            await asyncio.sleep(0)
+            await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_client_open_preopened_sock_and_set_handle():
+    # Pre-opened TCP socket via sock= works end-to-end through open().
+    async def _ping_server(reader, writer):
+        try:
+            writer.write(b"ok")
+            await writer.drain()
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(_ping_server, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        raw_conn = socket.create_connection(("127.0.0.1", port))
+        sock = TAsyncSocket(sock=raw_conn, connect_timeout=500)
+        try:
+            await sock.open()
+            assert sock.is_open()
+            assert await sock.read(2) == b"ok"
+        finally:
+            sock.close()
+        assert not sock.is_open()
+
+        # set_handle() on a host/port TAsyncSocket also wraps the given socket.
+        raw_conn2 = socket.create_connection(("127.0.0.1", port))
+        sock2 = TAsyncSocket(host="127.0.0.1", port=1, connect_timeout=500)
+        sock2.set_handle(raw_conn2)
+        try:
+            await sock2.open()
+            assert sock2.is_open()
+            assert await sock2.read(2) == b"ok"
+        finally:
+            sock2.close()
+        assert not sock2.is_open()
+
+        # Failure while wrapping a pre-opened socket closes it and raises.
+        bad_raw = Mock()
+        sock3 = TAsyncSocket(sock=bad_raw, connect_timeout=500)
+        with patch.object(sock3, "sock_factory",
+                          side_effect=OSError("wrap failed")):
+            with pytest.raises(TTransportException) as exc_info:
+                await sock3.open()
+        assert exc_info.value.type == TTransportException.NOT_OPEN
+        bad_raw.close.assert_called_once()
+        assert not sock3.is_open()
+    finally:
+        server.close()
+        await asyncio.sleep(0)
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_client_open_closes_writer_on_wait_for_completion_race():
+    mock_reader = AsyncMock(spec=asyncio.StreamReader)
+    mock_writer = AsyncMock(spec=asyncio.StreamWriter)
+
+    async def _fast_open(*args, **kwargs):
+        return mock_reader, mock_writer
+
+    async def _racing_wait_for(task, timeout):
+        await task
+        raise asyncio.TimeoutError
+
+    sock = TAsyncSocket(host="127.0.0.1", port=9090, connect_timeout=50)
+    with patch.object(sock, "sock_factory", side_effect=_fast_open), \
+            patch("thriftpy2.contrib.aio.socket.asyncio.wait_for",
+                  side_effect=_racing_wait_for):
+        with pytest.raises(TTransportException) as exc_info:
+            await sock.open()
+
+    assert exc_info.value.type == TTransportException.NOT_OPEN
+    mock_writer.close.assert_called_once()
+    assert not sock.is_open()
+
+
+def test_client_close_handles_preopened_sock_and_oserror():
+    raw = Mock()
+    raw.close.side_effect = OSError("already closed")
+    sock = TAsyncSocket(sock=raw)
+    assert sock.is_open()
+    sock.close()
+    raw.close.assert_called_once()
+    assert not sock.is_open()
+    sock.close()
+    raw.close.assert_called_once()
+
+    sock2 = TAsyncSocket(host="127.0.0.1", port=9090)
+    sock2.writer = Mock()
+    sock2.writer.is_closing.return_value = False
+    sock2.writer.close.side_effect = OSError("writer error")
+    sock2.raw_sock = Mock()
+    sock2.close()
+    sock2.writer.close.assert_called_once()
+    assert sock2.raw_sock is None
+    sock2.writer.is_closing.return_value = True
+    assert not sock2.is_open()
+    sock2.close()
+    sock2.writer.close.assert_called_once()
 
 
 class TestDeprecatedTimeoutKwarg:
