@@ -869,6 +869,58 @@ def test_client_close_handles_preopened_sock_and_oserror():
     sock2.writer.close.assert_called_once()
 
 
+@pytest.mark.asyncio
+async def test_client_open_preopened_reopen_cancel_and_no_double_close():
+    # 1. Reopening a pre-opened socket with no host/port raises NOT_OPEN cleanly.
+    s_open = Mock()
+    mock_reader = AsyncMock(spec=asyncio.StreamReader)
+    mock_writer = AsyncMock(spec=asyncio.StreamWriter)
+    mock_writer.get_extra_info.return_value = None
+    mock_writer.is_closing.return_value = False
+    sock = TAsyncSocket(sock=s_open)
+    with patch.object(sock, "sock_factory", AsyncMock(return_value=(mock_reader, mock_writer))):
+        await sock.open()
+    sock.close()
+    with pytest.raises(TTransportException) as exc_info:
+        await sock.open()
+    assert exc_info.value.type == TTransportException.NOT_OPEN
+
+    # 2. Cancelling open() on a pre-opened socket before writer adoption closes the raw sock.
+    s_cancel = Mock()
+    started = asyncio.Event()
+
+    async def _hang(*args, **kwargs):
+        started.set()
+        await asyncio.sleep(60)
+
+    sock_cancel = TAsyncSocket(sock=s_cancel)
+    with patch.object(sock_cancel, "sock_factory", side_effect=_hang):
+        task = asyncio.create_task(sock_cancel.open())
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    s_cancel.close.assert_called_once()
+    assert not sock_cancel.is_open()
+
+    # 3. If _configure_sock fails after writer adoption on a pre-opened socket,
+    # only writer.close() runs (no double-close on the pre-opened raw socket).
+    s_cfg = Mock()
+    cfg_writer = AsyncMock(spec=asyncio.StreamWriter)
+    bad_transport_sock = Mock()
+    bad_transport_sock.family = socket.AF_INET
+    bad_transport_sock.setsockopt.side_effect = OSError("setsockopt failed")
+    cfg_writer.get_extra_info.return_value = bad_transport_sock
+    sock_cfg = TAsyncSocket(sock=s_cfg)
+    with patch.object(sock_cfg, "sock_factory", AsyncMock(return_value=(mock_reader, cfg_writer))):
+        with pytest.raises(TTransportException) as exc_info:
+            await sock_cfg.open()
+    assert exc_info.value.type == TTransportException.NOT_OPEN
+    cfg_writer.close.assert_called_once()
+    s_cfg.close.assert_not_called()
+    assert not sock_cfg.is_open()
+
+
 class TestDeprecatedTimeoutKwarg:
     """
     Replace TAsyncSocket with a Mock object that raises a RuntimeError

@@ -165,8 +165,18 @@ class TAsyncSocket(TAsyncTransportBase):
         preopened = self._preopened_sock and self.raw_sock is not None
         if not preopened and self.is_open():
             self.close()
+        if (
+            not preopened
+            and not self.unix_socket
+            and (self.host is None or self.port is None)
+        ):
+            raise TTransportException(
+                type=TTransportException.NOT_OPEN,
+                message="Cannot open socket without host/port, unix_socket, or pre-opened handle",
+            )
 
         addr = self.unix_socket or (self.host, self.port)
+        transport_adopted = False
 
         try:
             kwargs: dict[str, Any] = {'ssl': self.ssl_context}
@@ -192,36 +202,48 @@ class TAsyncSocket(TAsyncTransportBase):
                     self.connect_timeout or None,
                 )
             except BaseException:
-                # On Python 3.10/3.11, wait_for cancellation can race with
-                # completion; close any completed writer so it does not leak.
-                if (
-                    connect_task.done()
-                    and not connect_task.cancelled()
+                # Cancel if still pending, or close any completed writer that
+                # raced with wait_for cancellation (Python 3.10/3.11) so it
+                # cannot leak.
+                if not connect_task.done():
+                    connect_task.cancel()
+                elif (
+                    not connect_task.cancelled()
                     and connect_task.exception() is None
                 ):
                     _, leaked_writer = connect_task.result()
                     leaked_writer.close()
+                    transport_adopted = True
+                    self.raw_sock = None
+                    self._preopened_sock = False
                 raise
 
+            # Once writer is constructed, asyncio owns the underlying fd.
+            transport_adopted = True
+            self._preopened_sock = False
             try:
                 raw_sock = writer.get_extra_info('socket')
                 if raw_sock is not None:
                     self._configure_sock(raw_sock)
             except BaseException:
+                self.raw_sock = None
                 writer.close()
                 raise
 
             self.reader, self.writer = reader, writer
             self.raw_sock = raw_sock
-            self._preopened_sock = False
 
         except (socket.error, OSError, asyncio.TimeoutError) as exc:
-            if preopened:
+            if preopened and not transport_adopted:
                 self.close()
             raise TTransportException(
                 type=TTransportException.NOT_OPEN,
                 message=f"Could not connect to {addr}",
             ) from exc
+        except BaseException:
+            if preopened and not transport_adopted:
+                self.close()
+            raise
 
     async def read(self, sz: int) -> bytes:
         try:
