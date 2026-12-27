@@ -14,7 +14,7 @@ import types
 from collections.abc import Sequence
 from typing import TextIO
 
-from .parser import parse, parse_fp
+from .parser import _parse_lock, parse, parse_fp
 from .exc import ThriftModuleNameConflict
 from .exc import ThriftParserError  # noqa: F401, re-exported for compat
 
@@ -75,21 +75,36 @@ def load_fp(source: TextIO, module_name: str) -> types.ModuleType:
     return thrift
 
 
-def load_str(
-    source: str,
-    module_name: str,
-    enable_cache: bool = False,
-) -> types.ModuleType:
+def load_str(source: str, module_name: str) -> types.ModuleType:
     """Load thrift IDL from a string as a module.
 
-    The parse cache is keyed by `module_name` only and shared with `load()`,
-    so caching is off by default: with `enable_cache=True`, a later call with
-    the same `module_name` returns the cached module even if `source` differs.
+    Loading the same `source` under the same `module_name` again returns the
+    existing module. If `source` differs, it is parsed again and the new module
+    replaces the old one in `sys.modules`. `ThriftModuleNameConflict` is raised
+    if `module_name` is already taken by a module not loaded by `load_str`.
+
+    `include` statements are not supported in `source`.
     """
-    thrift = parse_fp(io.StringIO(source), module_name,
-                      enable_cache=enable_cache)
-    sys.modules[module_name] = thrift
-    return thrift
+    if not isinstance(source, str):
+        raise TypeError(f'source must be str, not {type(source).__name__}')
+
+    with _parse_lock:
+        existing = sys.modules.get(module_name)
+        if existing is not None:
+            existing_source = getattr(existing, '__thrift_source__', None)
+            if existing_source is None:
+                raise ThriftModuleNameConflict(
+                    f'Module name "{module_name}" is already used by a module '
+                    'not loaded by load_str')
+            if existing_source == source:
+                return existing
+
+        # The shared parse cache is keyed by name only and also consulted when
+        # resolving includes, so keep modules loaded from strings out of it.
+        thrift = parse_fp(io.StringIO(source), module_name, enable_cache=False)
+        setattr(thrift, '__thrift_source__', source)
+        sys.modules[module_name] = thrift
+        return thrift
 
 
 def _import_module(import_name):

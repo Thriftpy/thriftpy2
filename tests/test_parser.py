@@ -1,3 +1,4 @@
+import pickle
 import sys
 import threading
 from pathlib import Path
@@ -6,7 +7,12 @@ import pytest
 
 from thriftpy2.thrift import TType
 from thriftpy2.parser import load, load_fp, load_str
-from thriftpy2.parser.exc import ThriftParserError, ThriftGrammarError
+from thriftpy2.parser import parser as _parser
+from thriftpy2.parser.exc import (
+    ThriftGrammarError,
+    ThriftModuleNameConflict,
+    ThriftParserError,
+)
 
 TEST_DIR = Path(__file__).parent
 
@@ -359,39 +365,69 @@ def test_load_fp():
     assert thrift.__thrift_meta__['services'] == [thrift.SharedService]
 
 
-def test_load_str():
-    from thriftpy2.parser import parser as _parser
-    _parser._thrift_cache.clear()
+@pytest.fixture
+def str_module_name():
+    name = 'load_str_case_thrift'
+    yield name
+    sys.modules.pop(name, None)
+    _parser._thrift_cache.pop(name, None)
 
+
+def test_load_str(str_module_name):
     path = TEST_DIR / 'parser-cases/shared.thrift'
     source = path.read_text(encoding='utf-8')
-    thrift = load_str(source, 'shared_from_str_thrift')
-    assert thrift.__name__ == 'shared_from_str_thrift'
+    thrift = load_str(source, str_module_name)
+    assert thrift.__name__ == str_module_name
     assert thrift.__thrift_file__ is None
     assert thrift.__thrift_meta__['structs'] == [thrift.SharedStruct]
     assert thrift.__thrift_meta__['services'] == [thrift.SharedService]
+    assert sys.modules[str_module_name] is thrift
+    assert str_module_name not in _parser._thrift_cache
 
 
-def test_load_str_cache_disabled_by_default():
-    from thriftpy2.parser import parser as _parser
-    _parser._thrift_cache.clear()
+def test_load_str_same_source(str_module_name):
+    source = 'struct Foo { 1: string bar }'
+    first = load_str(source, str_module_name)
+    foo = first.Foo(bar='baz')
+    assert load_str(source, str_module_name) is first
+    assert pickle.loads(pickle.dumps(foo)) == foo
 
-    first = load_str('const i32 X = 1', 'str_nocache_thrift')
-    second = load_str('const i32 X = 2', 'str_nocache_thrift')
+
+def test_load_str_different_source(str_module_name):
+    first = load_str('const i32 X = 1', str_module_name)
+    second = load_str('const i32 X = 2', str_module_name)
     assert first.X == 1
     assert second.X == 2
-    assert 'str_nocache_thrift' not in _parser._thrift_cache
+    assert sys.modules[str_module_name] is second
 
 
-def test_load_str_enable_cache():
-    from thriftpy2.parser import parser as _parser
-    _parser._thrift_cache.clear()
+def test_load_str_name_conflict(str_module_name):
+    thrift = load(TEST_DIR / 'parser-cases/shared.thrift',
+                  module_name=str_module_name)
+    with pytest.raises(ThriftModuleNameConflict) as excinfo:
+        load_str('const i32 X = 1', str_module_name)
+    assert str_module_name in str(excinfo.value)
+    assert sys.modules[str_module_name] is thrift
 
-    first = load_str('const i32 X = 1', 'str_cache_thrift', enable_cache=True)
-    second = load_str('const i32 X = 2', 'str_cache_thrift',
-                      enable_cache=True)
-    assert second is first
-    assert second.X == 1
+
+@pytest.mark.parametrize('source', [None, b'const i32 X = 1'])
+def test_load_str_invalid_source_type(str_module_name, source):
+    with pytest.raises(TypeError):
+        load_str(source, str_module_name)
+    assert str_module_name not in sys.modules
+
+
+def test_load_str_include_unsupported(str_module_name):
+    with pytest.raises(ThriftParserError) as excinfo:
+        load_str('include "shared.thrift"', str_module_name)
+    assert 'Unexpected include statement' in str(excinfo.value)
+    assert str_module_name not in sys.modules
+
+
+def test_load_str_invalid_module_name():
+    with pytest.raises(ThriftParserError) as excinfo:
+        load_str('const i32 X = 1', 'load_str_case')
+    assert "'_thrift' suffix" in str(excinfo.value)
 
 
 def test_e_load_fp():
