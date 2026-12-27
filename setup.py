@@ -19,6 +19,7 @@ if not PYPY:
     cythonize("thriftpy2/transport/cybase.pyx")
     cythonize("thriftpy2/transport/**/*.pyx")
     cythonize("thriftpy2/protocol/cybin/cybin.pyx")
+    cythonize("thriftpy2/protocol/cycompact/cycompact.pyx")
 
     libraries = []
     if WINDOWS:
@@ -38,6 +39,8 @@ if not PYPY:
     ext_modules.append(Extension("thriftpy2.protocol.cybin.cybin",
                                  ["thriftpy2/protocol/cybin/cybin.c"],
                                  libraries=libraries))
+    ext_modules.append(Extension("thriftpy2.protocol.cycompact.cycompact",
+                                 ["thriftpy2/protocol/cycompact/cycompact.c"]))
 
 setup(
       packages=find_packages(exclude=['benchmark', 'docs', 'tests']),
