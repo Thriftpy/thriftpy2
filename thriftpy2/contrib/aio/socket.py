@@ -7,7 +7,6 @@ import socket
 import ssl
 import struct
 import sys
-from asyncio import get_running_loop
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -54,8 +53,9 @@ class TAsyncSocket(TAsyncTransportBase):
         @param socket_family(str) socket.AF_INET or socket.AF_INET6. only
             take effect when using host/port
         @param socket_timeout   socket timeout in ms
-        @param connect_timeout  connect timeout in ms, only used in
-            connection, will be set to socket_timeout if not set.
+        @param connect_timeout  connect timeout in ms, covering address
+            resolution, TCP/Unix connect, and TLS handshake; defaults to
+            socket_timeout if not set.
         @param validate(bool)       Set to False to disable SSL certificate
             validation and hostname validation. Default enabled.
         @param cafile(str)          Path to a file of concatenated CA
@@ -73,8 +73,17 @@ class TAsyncSocket(TAsyncTransportBase):
             to persist SSLContext object. Caution it's easy to get wrong, only
             use if you know what you're doing.
         """
+        self.sock_factory: Callable[
+            ..., Awaitable[tuple[asyncio.StreamReader, asyncio.StreamWriter]]
+        ]
+        self._preopened_sock: bool = False
         if sock:
+            self.unix_socket = None
+            self.host = None
+            self.port = None
             self.raw_sock = sock
+            self.sock_factory = asyncio.open_connection
+            self._preopened_sock = True
         elif unix_socket:
             self.unix_socket = unix_socket
             self.host = None
@@ -115,22 +124,22 @@ class TAsyncSocket(TAsyncTransportBase):
             self.ssl_context = None
             self.server_hostname = None
 
-    def _init_sock(self) -> None:
-        if self.unix_socket:
-            _sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        else:
-            _sock = socket.socket(self.socket_family, socket.SOCK_STREAM)
-            _sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    def _configure_sock(self, sock: Any) -> None:
+        unix_family = getattr(socket, 'AF_UNIX', None)
+        is_unix = bool(self.unix_socket) or (
+            unix_family is not None and getattr(sock, 'family', None) == unix_family
+        )
+        if not is_unix:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
         # socket options
         linger = struct.pack('ii', 0, 0)
-        _sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
-        _sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-
-        self.raw_sock = _sock
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
 
     def set_handle(self, sock: socket.socket) -> None:
         self.raw_sock = sock
+        self._preopened_sock = True
 
     def set_timeout(self, ms: float | None) -> None:
         """Backward compat api, will bind the timeout to both connect_timeout
@@ -139,45 +148,102 @@ class TAsyncSocket(TAsyncTransportBase):
         self.socket_timeout = ms / 1000 if (ms and ms > 0) else None
         self.connect_timeout = self.socket_timeout
 
-        if self.raw_sock is not None:
-            self.raw_sock.settimeout(self.socket_timeout)
-
     def is_open(self) -> bool:
-        return bool(self.raw_sock)
+        if self.raw_sock is not None:
+            return True
+        writer = getattr(self, 'writer', None)
+        return writer is not None and not writer.is_closing()
 
     async def open(self) -> None:
-        self._init_sock()
-        raw_sock = self.raw_sock
-        assert raw_sock is not None
+        """Open the async connection using ``self.sock_factory``.
+
+        ``self.sock_factory`` is awaited directly with ``host``/``port``/
+        ``family`` (for TCP) or ``path`` (for Unix sockets) under
+        ``self.connect_timeout`` so connection setup is non-blocking and
+        cancellable.
+        """
+        preopened = self._preopened_sock and self.raw_sock is not None
+        if not preopened and self.is_open():
+            self.close()
+        if (
+            not preopened
+            and not self.unix_socket
+            and (self.host is None or self.port is None)
+        ):
+            raise TTransportException(
+                type=TTransportException.NOT_OPEN,
+                message="Cannot open socket without host/port, unix_socket, or pre-opened handle",
+            )
 
         addr = self.unix_socket or (self.host, self.port)
+        transport_adopted = False
 
         try:
-            if self.connect_timeout:
-                raw_sock.settimeout(self.connect_timeout)
-
-            loop = get_running_loop()
-            # The raw_sock.connect may block the event loop if the target
-            # server is slow or unreachable. Using a thread pool to solve it
-            # as a quick and dirty way. See #270.
-            await loop.run_in_executor(None, lambda: raw_sock.connect(addr))
-
-            if self.socket_timeout:
-                raw_sock.settimeout(self.socket_timeout)
-
-            kwargs: dict[str, Any] = {'sock': raw_sock, 'ssl': self.ssl_context}
+            kwargs: dict[str, Any] = {'ssl': self.ssl_context}
             if self.server_hostname:
                 kwargs['server_hostname'] = self.server_hostname
 
-            self.reader, self.writer = await asyncio.wait_for(
-                self.sock_factory(**kwargs),
-                self.socket_timeout
-            )
+            if preopened:
+                coro = self.sock_factory(sock=self.raw_sock, **kwargs)
+            elif self.unix_socket:
+                coro = self.sock_factory(path=self.unix_socket, **kwargs)
+            else:
+                coro = self.sock_factory(
+                    host=self.host,
+                    port=self.port,
+                    family=self.socket_family,
+                    **kwargs,
+                )
 
-        except (socket.error, OSError):
+            connect_task = asyncio.ensure_future(coro)
+            try:
+                reader, writer = await asyncio.wait_for(
+                    connect_task,
+                    self.connect_timeout or None,
+                )
+            except BaseException:
+                # Cancel if still pending, or close any completed writer that
+                # raced with wait_for cancellation (Python 3.10/3.11) so it
+                # cannot leak.
+                if not connect_task.done():
+                    connect_task.cancel()
+                elif (
+                    not connect_task.cancelled()
+                    and connect_task.exception() is None
+                ):
+                    _, leaked_writer = connect_task.result()
+                    leaked_writer.close()
+                    transport_adopted = True
+                    self.raw_sock = None
+                    self._preopened_sock = False
+                raise
+
+            # Once writer is constructed, asyncio owns the underlying fd.
+            transport_adopted = True
+            self._preopened_sock = False
+            try:
+                raw_sock = writer.get_extra_info('socket')
+                if raw_sock is not None:
+                    self._configure_sock(raw_sock)
+            except BaseException:
+                self.raw_sock = None
+                writer.close()
+                raise
+
+            self.reader, self.writer = reader, writer
+            self.raw_sock = raw_sock
+
+        except (socket.error, OSError, asyncio.TimeoutError) as exc:
+            if preopened and not transport_adopted:
+                self.close()
             raise TTransportException(
                 type=TTransportException.NOT_OPEN,
-                message=f"Could not connect to {addr}")
+                message=f"Could not connect to {addr}",
+            ) from exc
+        except BaseException:
+            if preopened and not transport_adopted:
+                self.close()
+            raise
 
     async def read(self, sz: int) -> bytes:
         try:
@@ -209,15 +275,27 @@ class TAsyncSocket(TAsyncTransportBase):
         await asyncio.wait_for(self.writer.drain(), self.socket_timeout)
 
     def close(self) -> None:
-        if not self.raw_sock:
+        writer = getattr(self, 'writer', None)
+        raw_sock = self.raw_sock
+        if raw_sock is None and writer is None:
             return
 
-        try:
-            self.writer.close()
-            self.raw_sock.close()
-            self.raw_sock = None
-        except (socket.error, OSError):
-            pass
+        if writer is not None and not writer.is_closing():
+            try:
+                writer.close()
+            except (socket.error, OSError):
+                pass
+
+        if self._preopened_sock and raw_sock is not None:
+            # Pre-opened raw socket (sock= or set_handle()); asyncio-owned
+            # connections use TransportSocket, whose fd is closed by writer.
+            try:
+                raw_sock.close()
+            except (socket.error, OSError):
+                pass
+
+        self.raw_sock = None
+        self._preopened_sock = False
 
 
 class TAsyncServerSocket:
