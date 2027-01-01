@@ -1108,6 +1108,16 @@ def _make_enum(thrift, name, kvs, annotations=None, lineno=None):
         '__thrift_lineno__': lineno,
         '__thrift_file__': getattr(thrift, '__thrift_file__', None)
     }
+
+    def __new__(cls, value):
+        # Behave like enum.Enum: TestEnum(1) returns the member value 1.
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f'{value!r} is not a valid {cls.__name__}')
+        if value not in cls._VALUES_TO_NAMES:
+            raise ValueError(f'{value!r} is not a valid {cls.__name__}')
+        return value
+
+    attrs['__new__'] = __new__
     cls = type(name, (object, ), attrs)
 
     _values_to_names = {}
